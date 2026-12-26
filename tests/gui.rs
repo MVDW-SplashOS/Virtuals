@@ -167,8 +167,8 @@ fn looks(a: &Rc<App>, w: &Rc<Window>) {
     spin(500);
     let d = w.window.visible_dialog().unwrap().downcast::<adw::PreferencesDialog>().unwrap();
     shot(&w.window, "7-system");
-    row(&d, "Processors").downcast::<adw::SpinRow>().unwrap().set_value(6.);
-    assert_eq!(v.machine.borrow().cpus, 6);
+    row(&d, "Processors").downcast::<adw::SpinRow>().unwrap().set_value(3.);
+    assert_eq!(v.machine.borrow().cpus, 3);
     let pages: Vec<adw::PreferencesPage> = {
         let mut p = vec![];
         fn all(w: &gtk::Widget, p: &mut Vec<adw::PreferencesPage>) {
@@ -199,7 +199,7 @@ fn looks(a: &Rc<App>, w: &Rc<Window>) {
         shot(&w.window, &format!("8-{}", p.title().to_lowercase()));
     }
     // everything is in the file, not only here
-    assert_eq!(a.store.all().iter().find(|m| m.name == "Fedora").unwrap().cpus, 6);
+    assert_eq!(a.store.all().iter().find(|m| m.name == "Fedora").unwrap().cpus, 3);
     d.force_close();
     spin(400);
     w.nav.pop();
