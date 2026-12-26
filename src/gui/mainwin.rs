@@ -1,6 +1,6 @@
 //! The window: the start page with all machines, and the page of one.
 
-use super::{new, page::Page, widgets, App};
+use super::{new, page::Page, remote, widgets, App};
 use crate::host::{self, Kvm};
 use crate::run::{State, Vm};
 use crate::ui::{self, Settings};
@@ -20,6 +20,8 @@ pub struct Window {
     search: gtk::SearchEntry,
     cards: RefCell<HashMap<String, Card>>,
     pub page: RefCell<Option<Rc<Page>>>,
+    /// a machine elsewhere, instead of a page
+    pub remote: RefCell<Option<Rc<remote::Remote>>>,
 }
 
 struct Card {
@@ -84,12 +86,14 @@ impl Window {
         window.set_content(Some(&toasts));
         bar.set_key_capture_widget(Some(&view));
 
-        let w = Rc::new(Window { app: app.clone(), window, nav, toasts, grid, stack, search, cards: RefCell::default(), page: RefCell::default() });
+        let w = Rc::new(Window { app: app.clone(), window, nav, toasts, grid, stack, search, cards: RefCell::default(), page: RefCell::default(), remote: RefCell::default() });
         let me = Rc::downgrade(&w);
         w.grid.connect_child_activated(move |_, c| if let Some(w) = me.upgrade() {
             let v = w.app.vms.borrow().iter().find(|v| v.id() == c.widget_name().as_str()).cloned();
             if let Some(v) = v {
                 w.open(&v);
+            } else if let Some(p) = crate::remote::kept().into_iter().find(|p| p.id == c.widget_name().as_str()) {
+                remote::open(&w, p, true);
             }
         });
         let me = Rc::downgrade(&w);
@@ -99,6 +103,10 @@ impl Window {
             let p = w.page.take();
             if let Some(p) = p {
                 p.leave();
+            }
+            let r = w.remote.take();
+            if let Some(r) = r {
+                r.leave();
             }
             w.shortcuts(true);
             w.fill();
@@ -110,7 +118,14 @@ impl Window {
         };
         act("new", |w| new::open(w, None));
         act("menu", |w| if let Some(p) = &*w.page.borrow() { p.open_menu() });
-        act("fullscreen", |w| if let Some(p) = &*w.page.borrow() { p.fullscreen(!w.window.is_fullscreen()) });
+        act("fullscreen", |w| {
+            let on = !w.window.is_fullscreen();
+            if let Some(p) = &*w.page.borrow() {
+                p.fullscreen(on);
+            } else if let Some(r) = &*w.remote.borrow() {
+                r.fullscreen(on);
+            }
+        });
         let f = find.clone();
         ui::action(&app.app, &w.window, "win", "search", &[], move || f.set_active(true));
         let a = app.app.clone();
@@ -134,7 +149,7 @@ impl Window {
         drop.connect_drop(move |_, v, _, _| {
             let f = v.get::<gdk::FileList>().ok().and_then(|l| l.files().first().and_then(|f| f.path()));
             match (me.upgrade(), f) {
-                (Some(w), Some(f)) if w.page.borrow().is_none() => {
+                (Some(w), Some(f)) if w.page.borrow().is_none() && w.remote.borrow().is_none() => {
                     new::open(&w, Some(f));
                     true
                 }
@@ -241,6 +256,9 @@ impl Window {
             self.cards.borrow_mut().insert(v.id(), c);
             self.changed(v);
         }
+        for p in crate::remote::kept() {
+            self.grid.append(&remote::card(self, &p));
+        }
         self.filter();
     }
 
@@ -255,7 +273,20 @@ impl Window {
                 c.child.set_visible(yes);
             }
         }
-        self.stack.set_visible_child_name(if self.cards.borrow().is_empty() { "empty" } else if any { "all" } else { "none" });
+        let mut others = false;
+        let mut c = self.grid.first_child();
+        for p in crate::remote::kept() {
+            while c.as_ref().is_some_and(|x| x.widget_name() != p.id) {
+                c = c.and_then(|x| x.next_sibling());
+            }
+            let yes = p.name.to_lowercase().contains(&want);
+            others = true;
+            any |= yes;
+            if let Some(c) = &c {
+                c.set_visible(yes);
+            }
+        }
+        self.stack.set_visible_child_name(if self.cards.borrow().is_empty() && !others { "empty" } else if any { "all" } else { "none" });
     }
 
     pub fn changed(&self, v: &Rc<Vm>) {

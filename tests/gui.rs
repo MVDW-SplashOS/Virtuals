@@ -93,11 +93,19 @@ fn main() {
     let w = Window::new(&a);
     a.window.replace(Some(w.clone()));
     w.window.present();
-    if !part.starts_with('m') {
+    if part.is_empty() || part == "l" {
         looks(&a, &w);
         println!("looks ok");
     }
     let qemu = host::program("qemu-system-x86_64").is_some();
+    if part.is_empty() && qemu || part == "else" {
+        elsewhere(&w, &dir);
+        println!("elsewhere ok");
+    }
+    if part == "speed" {
+        speed(&a, &w);
+        return;
+    }
     if part == "3d" && qemu {
         // needs a graphics card, so not part of the others
         let v = make(&a, "Drawn", "alpine", System::Linux);
@@ -115,7 +123,7 @@ fn main() {
         spin(1000);
         return;
     }
-    if !part.starts_with('l') && qemu {
+    if (part.is_empty() || part == "m") && qemu {
         machine(&a, &w);
         println!("machine ok");
     }
@@ -333,4 +341,123 @@ fn machine(a: &Rc<App>, w: &Rc<Window>) {
     let e = wait(20, { let x = x.clone(); async move { x.start().await } }).unwrap_err();
     assert!(e.contains("nothing-like-this"), "{e}");
     assert_eq!(x.state(), State::Off);
+}
+
+/// QEMUs that somebody else started: over VNC, with and without a password,
+/// and over the control socket, with a picture from VNC and from D-Bus.
+fn elsewhere(w: &Rc<Window>, dir: &std::path::Path) {
+    use splash_virtuals::remote::{self, Place};
+    let (qmp, qmp2, vnc) = (dir.join("q1"), dir.join("q2"), dir.join("v1"));
+    let q = host::program("qemu-system-x86_64").unwrap();
+    let start = |name: &str, more: &[String]| std::process::Command::new(&q).args(["-name", name, "-M", "q35", "-accel", "tcg", "-m", "256", "-nodefaults", "-device", "virtio-vga", "-device", "qemu-xhci", "-device", "usb-tablet", "-device", "usb-kbd"]).args(more).spawn().unwrap();
+    let mut one = start("Other", &["-display".into(), "none".into(), "-vnc".into(), "127.0.0.1:71,password=on".into(), "-qmp".into(), format!("unix:{},server=on,wait=off", qmp.display())]);
+    let mut two = start("Third", &["-display".into(), "dbus,p2p=on".into(), "-qmp".into(), format!("unix:{},server=on,wait=off", qmp2.display())]);
+    let mut three = start("Plain", &["-display".into(), "none".into(), "-vnc".into(), format!("unix:{}", vnc.display())]);
+    assert!(until(15_000, || qmp.exists() && qmp2.exists() && vnc.exists()));
+    spin(1000);
+    let found = remote::running(std::path::Path::new("/nowhere"));
+    for n in ["Other", "Third", "Plain"] {
+        assert!(found.iter().any(|f| f.name == n), "{n}: {found:?}");
+    }
+    gui::remote::ask(w);
+    shot(&w.window, "f-ask");
+    w.window.visible_dialog().unwrap().force_close();
+    spin(300);
+
+    for (at, name, control) in [(&vnc, "Plain", false), (&qmp2, "Third", true)] {
+        gui::remote::open(w, Place { name: name.into(), address: at.display().to_string(), ..Place::default() }, false);
+        assert!(until(15_000, || w.remote.borrow().as_ref().is_some_and(|r| r.screen.size().is_some())), "{name}: no picture, {}", texts(&w.window));
+        let r = w.remote.borrow().clone().unwrap();
+        // the size of the window goes there and comes back
+        let ok = until(8000, || r.screen.size().is_some_and(|(w, _)| w == r.screen.width() as u32 & !7));
+        println!("{name}: {:?} in {}x{}, resized {ok}", r.screen.size(), r.screen.width(), r.screen.height());
+        r.screen.press(&[28]);
+        shot(&w.window, &format!("g-{}", name.to_lowercase()));
+        assert_eq!(find(w.window.upcast_ref(), &|w| w.tooltip_text().as_deref() == Some("Menu")).is_some(), control);
+        w.nav.pop();
+        spin(500);
+        assert!(w.remote.borrow().is_none());
+    }
+
+    // with a password, set through its own control socket
+    let place = Place { address: qmp.display().to_string(), ..Place::default() };
+    let run = dir.join("run");
+    let c = wait(10, async move { splash_virtuals::qmp::Qmp::connect(&qmp).await }).unwrap();
+    wait(5, { let c = c.clone(); async move { c.run("set_password", serde_json::json!({"protocol": "vnc", "password": "geheim12"})).await } }).unwrap();
+    drop(c);
+    spin(300);
+    let go = |p: Option<&'static str>| wait(20, { let (l, r) = (place.clone(), run.clone()); async move { remote::connect(&l, p, &r).await } });
+    use splash_virtuals::vnc::Wrong;
+    assert_eq!(go(None).err(), Some(Wrong::Password));
+    spin(300);
+    assert_eq!(go(Some("not this")).err(), Some(Wrong::Password));
+    spin(300);
+    let l = go(Some("geheim12")).ok().expect("the right password");
+    assert!(l.vnc.is_some() && l.qmp.is_some() && l.name == "Other");
+    drop(l);
+    // nothing there, and something else there
+    assert!(matches!(wait(20, { let r = run.clone(); async move { remote::connect(&Place { address: "localhost:59999".into(), ..Place::default() }, None, &r).await } }), Err(Wrong::Other(_))));
+    // both are kept, once
+    assert_eq!(remote::kept().iter().map(|p| p.name.clone()).collect::<Vec<_>>(), ["Plain", "Third"]);
+    w.fill();
+    shot(&w.window, "h-kept");
+    for p in [&mut one, &mut two, &mut three] {
+        p.kill().unwrap();
+        p.wait().unwrap();
+    }
+    remote::keep(&[]).unwrap();
+    w.fill();
+}
+
+fn texts(w: &impl IsA<gtk::Widget>) -> String {
+    fn all(w: &gtk::Widget, t: &mut String) {
+        if let Some(l) = w.downcast_ref::<gtk::Label>().filter(|l| l.is_mapped()) { *t += &format!("{} | ", l.text()) }
+        let mut c = w.first_child();
+        while let Some(x) = c { all(&x, t); c = x.next_sibling(); }
+    }
+    let mut t = String::new();
+    all(w.upcast_ref(), &mut t);
+    t
+}
+
+/// What showing costs this computer: a system that paints all the time.
+/// `gui speed`, with TEST_ISO an Alpine; SPLASH_VIRTUALS_COPY=1 is the old way.
+fn speed(a: &Rc<App>, w: &Rc<Window>) {
+    let v = make(a, "Fast", "alpine", System::Linux);
+    v.change(|m| {
+        m.memory = 1024;
+        m.cpus = 4;
+        m.drives[1].file = std::env::var_os("TEST_ISO").expect("TEST_ISO").into();
+    }).unwrap();
+    w.open(&v);
+    wait(60, { let v = v.clone(); async move { v.start().await } }).unwrap();
+    let p = w.page.borrow().clone().unwrap();
+    spin(90_000);
+    // root; then: while :; do cat /dev/urandom>/dev/fb0; done
+    let us = |c: char| -> (u32, bool) {
+        let rows = [("1234567890-=", 2), ("qwertyuiop[]", 16), ("asdfghjkl;'`", 30), ("\\zxcvbnm,./", 43)];
+        let up = [("!@#$%^&*()_+", 2), ("QWERTYUIOP{}", 16), ("ASDFGHJKL:\"~", 30), ("|ZXCVBNM<>?", 43)];
+        if c == ' ' { return (57, false) }
+        if c == '\n' { return (28, false) }
+        for (set, shift) in [(rows, false), (up, true)] {
+            for (r, n) in set { if let Some(i) = r.chars().position(|x| x == c) { return (n + i as u32, shift) } }
+        }
+        panic!("{c}")
+    };
+    let write = |t: &str| for c in t.chars() {
+        let (k, shift) = us(c);
+        if shift { p.screen.press(&[42, k]) } else { p.screen.press(&[k]) }
+        spin(30);
+    };
+    write("root\n");
+    spin(5000);
+    write("head -c 9000000 /dev/urandom>/r; while :; do cat /r>/dev/fb0; done\n");
+    spin(4000);
+    let (t0, n0) = (host::usage(std::process::id()).unwrap().0, p.screen.pictures());
+    spin(10_000);
+    let (t1, n1) = (host::usage(std::process::id()).unwrap().0, p.screen.pictures());
+    shot(&w.window, "s-speed");
+    println!("{:?}: {} pictures in 10 s, {:.2} ms of processor time each", p.screen.size(), n1 - n0, (t1 - t0) as f64 * 10. / (n1 - n0).max(1) as f64);
+    wait(10, { let v = v.clone(); async move { v.force_off().await } }).unwrap();
+    spin(500);
 }

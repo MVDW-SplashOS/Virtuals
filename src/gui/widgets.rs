@@ -2,6 +2,7 @@
 
 use super::mainwin::Window;
 use crate::catalog::{self, Entry};
+use crate::display::{combinations, Screen};
 use crate::model::{Machine, System};
 use crate::run::{State, Vm};
 use adw::prelude::*;
@@ -123,4 +124,28 @@ pub fn monitor(w: &Rc<Window>, v: &Rc<Vm>) {
         });
     });
     d.present(Some(&w.window));
+}
+
+/// Keys that this computer would keep for itself.
+pub fn key_list(screen: &Screen) -> gtk::Popover {
+    let b = gtk::Box::builder().orientation(gtk::Orientation::Vertical).build();
+    let pop = gtk::Popover::builder().child(&b).css_classes(["menu"]).build();
+    for (name, keys) in combinations() {
+        let i = gtk::Button::builder().label(name).css_classes(["flat"]).build();
+        if let Some(l) = i.child().and_downcast::<gtk::Label>() {
+            l.set_halign(gtk::Align::Start);
+        }
+        let (s, pop) = (screen.downgrade(), pop.downgrade());
+        i.connect_clicked(move |_| {
+            if let Some(pop) = pop.upgrade() {
+                pop.popdown();
+            }
+            if let Some(s) = s.upgrade() {
+                s.press(&keys);
+                s.grab_focus();
+            }
+        });
+        b.append(&i);
+    }
+    pop
 }

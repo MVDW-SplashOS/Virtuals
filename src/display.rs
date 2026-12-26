@@ -1,15 +1,18 @@
 //! The screen of a machine as a widget, through the D-Bus display of QEMU
 //! (ui/dbus-display1.xml there): it draws what the system shows, and passes
-//! on keys, the pointer, the size of the window and copied text.
+//! on keys, the pointer, the size of the window and copied text. A machine
+//! elsewhere comes through VNC instead (vnc.rs), into the same widget.
 
 use crate::keys::{self, qnum};
 use crate::qmp::{self, Qmp};
+use crate::vnc::Vnc;
 use adw::prelude::*;
 use adw::subclass::prelude::*;
 use gtk::{gdk, gio, glib, graphene};
 use std::cell::{Cell, RefCell};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 const ROOT: &str = "/org/qemu/Display1";
@@ -23,7 +26,17 @@ const LISTENER: &str = r#"<node><interface name="org.qemu.Display1.Listener">
 <method name="MouseSet"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
 <method name="CursorDefine"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="ay" direction="in"/></method>
 <property name="Interfaces" type="as" access="read"/>
+</interface>
+<interface name="org.qemu.Display1.Listener.Unix.Map">
+<method name="ScanoutMap"><arg type="h" direction="in"/><arg type="u" direction="in"/><arg type="u" direction="in"/><arg type="u" direction="in"/><arg type="u" direction="in"/><arg type="u" direction="in"/></method>
+<method name="UpdateMap"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+</interface>
+<interface name="org.qemu.Display1.Listener.Unix.ScanoutDMABUF2">
+<method name="ScanoutDMABUF2"><arg type="ah" direction="in"/><arg type="u" direction="in"/><arg type="u" direction="in"/><arg type="u" direction="in"/><arg type="u" direction="in"/><arg type="au" direction="in"/><arg type="au" direction="in"/><arg type="u" direction="in"/><arg type="u" direction="in"/><arg type="u" direction="in"/><arg type="u" direction="in"/><arg type="t" direction="in"/><arg type="b" direction="in"/></method>
 </interface></node>"#;
+
+/// Besides the first: what QEMU may use when it is there.
+const EXTRA: [&str; 2] = ["org.qemu.Display1.Listener.Unix.Map", "org.qemu.Display1.Listener.Unix.ScanoutDMABUF2"];
 
 const CLIPBOARD: &str = r#"<node><interface name="org.qemu.Display1.Clipboard">
 <method name="Register"/><method name="Unregister"/>
@@ -35,17 +48,70 @@ const CLIPBOARD: &str = r#"<node><interface name="org.qemu.Display1.Clipboard">
 
 const TEXT: &str = "text/plain;charset=utf-8";
 
+/// Rows of a picture that go to the graphics card together: a window that moves
+/// changes a part of the screen, and only that part is sent again.
+const STRIP: usize = 64;
+
+/// The memory QEMU draws into, shared with us: nothing is copied on the way.
+struct Map {
+    start: *mut std::ffi::c_void,
+    length: usize,
+    offset: usize,
+    stride: usize,
+    format: u32,
+}
+
+// SAFETY: only read, and gone when the last user is gone
+unsafe impl Send for Map {}
+unsafe impl Sync for Map {}
+
+impl Map {
+    fn new(fd: &OwnedFd, offset: usize, stride: usize, height: usize, format: u32) -> Option<Map> {
+        let length = offset.checked_add(stride.checked_mul(height)?)?;
+        // reading behind the end of the file would end the app
+        if length == 0 || (rustix::fs::fstat(fd).ok()?.st_size as usize) < length {
+            return None;
+        }
+        // SAFETY: a new place in memory, only for reading
+        let start = unsafe { rustix::mm::mmap(std::ptr::null_mut(), length, rustix::mm::ProtFlags::READ, rustix::mm::MapFlags::SHARED, fd, 0) }.ok()?;
+        Some(Map { start, length, offset, stride, format })
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: mapped as long as self. QEMU may draw meanwhile: then a
+        // picture shows half of the next one, until the next update
+        unsafe { std::slice::from_raw_parts(self.start as *const u8, self.length) }.get(self.offset..).unwrap_or(&[])
+    }
+}
+
+impl Drop for Map {
+    fn drop(&mut self) {
+        // SAFETY: nobody has a slice of it any more
+        let _ = unsafe { rustix::mm::munmap(self.start, self.length) };
+    }
+}
+
+/// Some rows of it, for a texture.
+struct Rows(Arc<Map>, std::ops::Range<usize>);
+
+impl AsRef<[u8]> for Rows {
+    fn as_ref(&self) -> &[u8] {
+        self.0.bytes().get(self.1.clone()).unwrap_or(&[])
+    }
+}
+
 /// What the system shows, as it came: 4 bytes a pixel, blue first.
 #[derive(Default)]
 pub struct Frame {
     pub width: usize,
     pub height: usize,
     data: Vec<u8>,
+    map: Option<Arc<Map>>,
 }
 
 impl Frame {
     pub fn new(width: usize, height: usize) -> Frame {
-        Frame { width, height, data: vec![0; width * height * 4] }
+        Frame { width, height, data: vec![0; width * height * 4], map: None }
     }
 
     /// Takes over a rectangle; false when it does not fit or is unknown.
@@ -83,17 +149,37 @@ impl Frame {
         true
     }
 
-    fn texture(&self) -> gdk::Texture {
-        gdk::MemoryTexture::new(self.width as i32, self.height as i32, gdk::MemoryFormat::B8g8r8x8, &glib::Bytes::from(&self.data), self.width * 4).upcast()
+    /// Part of the picture somewhere else in it, as a window that is moved.
+    pub fn copy(&mut self, from: (usize, usize), to: (usize, usize), w: usize, h: usize) -> bool {
+        if from.0.max(to.0) + w > self.width || from.1.max(to.1) + h > self.height {
+            return false;
+        }
+        let at = |(x, y): (usize, usize), row: usize| ((y + row) * self.width + x) * 4;
+        // (the parts may lie over each other)
+        let rows: Vec<usize> = if from.1 < to.1 { (0..h).rev().collect() } else { (0..h).collect() };
+        for row in rows {
+            let a = at(from, row);
+            self.data.copy_within(a..a + w * 4, at(to, row));
+        }
+        true
+    }
+
+    fn rows(&self, y: usize, h: usize) -> gdk::Texture {
+        let (bytes, stride) = match &self.map {
+            Some(m) => (glib::Bytes::from_owned(Rows(m.clone(), y * m.stride..(y + h - 1) * m.stride + self.width * 4)), m.stride),
+            None => (glib::Bytes::from(&self.data[y * self.width * 4..(y + h) * self.width * 4]), self.width * 4),
+        };
+        gdk::MemoryTexture::new(self.width as i32, h as i32, gdk::MemoryFormat::B8g8r8x8, &bytes, stride).upcast()
     }
 }
 
 /// A picture that stays on the graphics card (3D acceleration).
 struct Shared {
-    fd: OwnedFd,
+    planes: Vec<(OwnedFd, u32, u32)>,
     width: u32,
     height: u32,
-    stride: u32,
+    /// the part of it that is the screen
+    part: (u32, u32, u32, u32),
     fourcc: u32,
     modifier: u64,
     /// false: OpenGL drew it upside down
@@ -105,9 +191,15 @@ pub struct Inner {
     frame: RefCell<Frame>,
     shared: RefCell<Option<Shared>>,
     texture: RefCell<Option<gdk::Texture>>,
+    strips: RefCell<Vec<Option<gdk::Texture>>>,
+    /// shared memory in a format GTK does not have
+    other: RefCell<Option<Map>>,
+    /// pictures shown so far
+    drawn: Cell<u64>,
     changed: Cell<bool>,
     flipped: Cell<bool>,
     console: RefCell<Option<gio::DBusConnection>>,
+    vnc: RefCell<Option<Rc<Vnc>>>,
     picture: RefCell<Option<gio::DBusConnection>>,
     down: RefCell<Vec<u32>>,
     absolute: Cell<bool>,
@@ -156,60 +248,92 @@ impl WidgetImpl for Inner {
 
     fn snapshot(&self, s: &gtk::Snapshot) {
         let w = self.obj();
-        if self.changed.replace(false) {
-            let t = match &*self.shared.borrow() {
-                Some(d) => {
-                    let t = dmabuf(d);
-                    if t.is_none() && !self.failed.replace(true) {
-                        let f = self.on_failure.borrow().clone();
-                        if let Some(f) = f {
-                            // (not while drawing)
-                            glib::idle_add_local_once(move || f());
-                        }
-                    }
-                    t
-                }
-                None => {
-                    let f = self.frame.borrow();
-                    (f.width > 0).then(|| f.texture())
-                }
-            };
-            self.texture.replace(t);
-        }
-        let Some(t) = self.texture.borrow().clone() else { return };
         let r = w.area();
+        let Some((pw, _)) = w.size() else { return };
         // exact pixels stay sharp
-        let k = r.width() as f64 * w.scale_factor() as f64 / t.width() as f64;
-        let filter = if (k - k.round()).abs() < 0.001 && k >= 1. { gtk::gsk::ScalingFilter::Nearest } else if k < 1. { gtk::gsk::ScalingFilter::Trilinear } else { gtk::gsk::ScalingFilter::Linear };
-        if self.flipped.get() {
-            s.save();
-            s.translate(&graphene::Point::new(0., 2. * r.y() + r.height()));
-            s.scale(1., -1.);
-            s.append_scaled_texture(&t, filter, &r);
-            s.restore();
+        let k = r.width() as f64 * w.scale_factor() as f64 / pw as f64;
+        let exact = (k - k.round()).abs() < 0.001 && k >= 1.;
+        let filter = if exact { gtk::gsk::ScalingFilter::Nearest } else if k < 1. { gtk::gsk::ScalingFilter::Trilinear } else { gtk::gsk::ScalingFilter::Linear };
+        let changed = self.changed.replace(false);
+        if changed {
+            self.drawn.set(self.drawn.get() + 1);
+        }
+        if let Some(d) = &*self.shared.borrow() {
+            if changed || self.texture.borrow().is_none() {
+                let t = dmabuf(d, self.texture.borrow().as_ref());
+                if t.is_none() && !self.failed.replace(true) {
+                    let f = self.on_failure.borrow().clone();
+                    if let Some(f) = f {
+                        // (not while drawing)
+                        glib::idle_add_local_once(move || f());
+                    }
+                }
+                self.texture.replace(t);
+            }
+            let Some(t) = self.texture.borrow().clone() else { return };
+            // the whole picture, so that its part is where the screen is
+            let (x, y, pw, ph) = d.part;
+            let (kx, ky) = (r.width() / pw as f32, r.height() / ph as f32);
+            let all = graphene::Rect::new(r.x() - x as f32 * kx, r.y() - y as f32 * ky, t.width() as f32 * kx, t.height() as f32 * ky);
+            let part = (t.width() as u32, t.height() as u32) != (pw, ph);
+            if part {
+                s.push_clip(&r);
+            }
+            if self.flipped.get() {
+                s.save();
+                s.translate(&graphene::Point::new(0., 2. * all.y() + all.height()));
+                s.scale(1., -1.);
+                s.append_scaled_texture(&t, filter, &all);
+                s.restore();
+            } else {
+                s.append_scaled_texture(&t, filter, &all);
+            }
+            if part {
+                s.pop();
+            }
+            return;
+        }
+        let f = self.frame.borrow();
+        if exact {
+            self.texture.take();
+            let mut strips = self.strips.borrow_mut();
+            strips.resize(f.height.div_ceil(STRIP), None);
+            let one = r.height() / f.height as f32;
+            for (i, t) in strips.iter_mut().enumerate() {
+                let (y, h) = (i * STRIP, STRIP.min(f.height - i * STRIP));
+                let t = t.get_or_insert_with(|| f.rows(y, h));
+                s.append_scaled_texture(t, filter, &graphene::Rect::new(r.x(), r.y() + y as f32 * one, r.width(), h as f32 * one));
+            }
         } else {
-            s.append_scaled_texture(&t, filter, &r);
+            // (strips would show their edges)
+            if changed || self.texture.borrow().is_none() {
+                self.texture.replace(Some(f.rows(0, f.height)));
+            }
+            s.append_scaled_texture(self.texture.borrow().as_ref().unwrap(), filter, &r);
         }
     }
 }
 
-fn dmabuf(d: &Shared) -> Option<gdk::Texture> {
+fn dmabuf(d: &Shared, before: Option<&gdk::Texture>) -> Option<gdk::Texture> {
     let display = gdk::Display::default()?;
     let b = gdk::DmabufTextureBuilder::new();
-    // the texture keeps its own descriptor: QEMU sends another picture later
-    let fd = d.fd.try_clone().ok()?;
+    // the texture keeps its own descriptors: QEMU sends another picture later
+    let fds: Vec<OwnedFd> = d.planes.iter().map(|p| p.0.try_clone().ok()).collect::<Option<_>>()?;
     b.set_display(&display);
     b.set_width(d.width);
     b.set_height(d.height);
     b.set_fourcc(d.fourcc);
     b.set_modifier(d.modifier);
-    b.set_n_planes(1);
-    b.set_stride(0, d.stride);
-    b.set_offset(0, 0);
-    // SAFETY: the descriptor stays open until the texture is gone
+    b.set_n_planes(d.planes.len() as u32);
+    // SAFETY: the descriptors stay open until the texture is gone
     let r = unsafe {
-        b.set_fd(0, fd.as_raw_fd());
-        b.build_with_release_func(move || drop(fd))
+        for (i, (_, offset, stride)) in d.planes.iter().enumerate() {
+            b.set_fd(i as u32, fds[i].as_raw_fd());
+            b.set_offset(i as u32, *offset);
+            b.set_stride(i as u32, *stride);
+        }
+        b.set_update_texture(before.filter(|t| (t.width() as u32, t.height() as u32) == (d.width, d.height)));
+        b.build_with_release_func(move || drop(fds))
     };
     r.map_err(|e| glib::g_debug!("virtuals", "a picture of the graphics card cannot be shown: {e}")).ok()
 }
@@ -246,11 +370,16 @@ impl Screen {
         self.imp().on_size.replace(Some(Rc::new(f)));
     }
 
+    /// How many pictures were shown, to measure.
+    pub fn pictures(&self) -> u64 {
+        self.imp().drawn.get()
+    }
+
     /// Pixels of the system.
     pub fn size(&self) -> Option<(u32, u32)> {
         let i = self.imp();
         if let Some(s) = &*i.shared.borrow() {
-            return Some((s.width, s.height));
+            return Some((s.part.2, s.part.3));
         }
         let f = i.frame.borrow();
         (f.width > 0).then_some((f.width as u32, f.height as u32))
@@ -283,14 +412,14 @@ impl Screen {
                     d.push(q);
                 }
                 drop(d);
-                s.send("Keyboard", "Press", &(q,));
+                s.key(q, key, true);
             }
             glib::Propagation::Stop
         });
         let me = self.downgrade();
-        k.connect_key_released(move |_, _, code, _| if let (Some(s), Some(q)) = (me.upgrade(), qnum(code)) {
+        k.connect_key_released(move |_, key, code, _| if let (Some(s), Some(q)) = (me.upgrade(), qnum(code)) {
             s.imp().down.borrow_mut().retain(|d| *d != q);
-            s.send("Keyboard", "Release", &(q,));
+            s.key(q, key, false);
         });
         self.add_controller(k);
 
@@ -299,7 +428,7 @@ impl Screen {
         f.connect_leave(move |_| if let Some(s) = me.upgrade() {
             // a key that is let go elsewhere would stay down here
             for q in s.imp().down.take() {
-                s.send("Keyboard", "Release", &(q,));
+                s.key(q, gdk::Key::VoidSymbol, false);
             }
             s.grab_keys(false);
         });
@@ -319,13 +448,13 @@ impl Screen {
             s.grab_keys(true);
             s.moved(x, y);
             if let Some(b) = button(c.current_button()) {
-                s.send("Mouse", "Press", &(b,));
+                s.button(b, true);
             }
         });
         let me = self.downgrade();
-        c.connect_unpaired_release(move |_, _, _, b, _| if let (Some(s), Some(b)) = (me.upgrade(), button(b)) { s.send("Mouse", "Release", &(b,)) });
+        c.connect_unpaired_release(move |_, _, _, b, _| if let (Some(s), Some(b)) = (me.upgrade(), button(b)) { s.button(b, false) });
         let me = self.downgrade();
-        c.connect_released(move |c, _, _, _| if let (Some(s), Some(b)) = (me.upgrade(), button(c.current_button())) { s.send("Mouse", "Release", &(b,)) });
+        c.connect_released(move |c, _, _, _| if let (Some(s), Some(b)) = (me.upgrade(), button(c.current_button())) { s.button(b, false) });
         self.add_controller(c);
 
         let w = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
@@ -341,8 +470,8 @@ impl Screen {
             for (v, less, more) in [(&mut y, 3u32, 4u32), (&mut x, 7, 8)] {
                 while v.abs() >= 1. {
                     let b = if *v < 0. { less } else { more };
-                    s.send("Mouse", "Press", &(b,));
-                    s.send("Mouse", "Release", &(b,));
+                    s.button(b, true);
+                    s.button(b, false);
                     *v -= v.signum();
                 }
             }
@@ -356,7 +485,7 @@ impl Screen {
     /// Super, Alt+Tab and so on go to the system in the machine.
     pub fn grab_keys(&self, on: bool) {
         let Some(t) = self.root().and_then(|r| r.surface()).and_downcast::<gdk::Toplevel>() else { return };
-        if on && self.imp().console.borrow().is_some() { t.inhibit_system_shortcuts(None::<&gdk::Event>) } else { t.restore_system_shortcuts() }
+        if on && self.connected() { t.inhibit_system_shortcuts(None::<&gdk::Event>) } else { t.restore_system_shortcuts() }
     }
 
     fn moved(&self, x: f64, y: f64) {
@@ -365,11 +494,27 @@ impl Screen {
         let (ox, oy) = i.pointer.replace((x, y));
         let r = self.area();
         let k = w as f64 / r.width() as f64;
-        if i.absolute.get() {
-            let at = |v: f64, start: f32, max: u32| ((v - start as f64) * k).clamp(0., max as f64 - 1.) as u32;
+        let at = |v: f64, start: f32, max: u32| ((v - start as f64) * k).clamp(0., max as f64 - 1.) as u32;
+        if let Some(v) = &*i.vnc.borrow() {
+            v.pointer(at(x, r.x(), w), at(y, r.y(), h));
+        } else if i.absolute.get() {
             self.send("Mouse", "SetAbsPosition", &(at(x, r.x(), w), at(y, r.y(), h)));
         } else {
             self.send("Mouse", "RelMotion", &(((x - ox) * k).round() as i32, ((y - oy) * k).round() as i32));
+        }
+    }
+
+    fn key(&self, q: u32, sym: gdk::Key, down: bool) {
+        match &*self.imp().vnc.borrow() {
+            Some(v) => v.key(q, sym, down),
+            None => self.send("Keyboard", if down { "Press" } else { "Release" }, &(q,)),
+        }
+    }
+
+    fn button(&self, b: u32, down: bool) {
+        match &*self.imp().vnc.borrow() {
+            Some(v) => v.button(b, down),
+            None => self.send("Mouse", if down { "Press" } else { "Release" }, &(b,)),
         }
     }
 
@@ -385,17 +530,17 @@ impl Screen {
 
     pub fn press(&self, keys: &[u32]) {
         for k in keys {
-            self.send("Keyboard", "Press", &(*k,));
+            self.key(*k, keys::symbol(*k), true);
         }
         for k in keys.iter().rev() {
-            self.send("Keyboard", "Release", &(*k,));
+            self.key(*k, keys::symbol(*k), false);
         }
     }
 
     /// The system gets a monitor as large as this widget, once it stops changing.
     fn ask_size(&self) {
         let i = self.imp();
-        if !i.fit.get() || i.console.borrow().is_none() || !self.is_mapped() {
+        if !i.fit.get() || !self.connected() || !self.is_mapped() {
             return;
         }
         if let Some(t) = i.waiting.take() {
@@ -411,15 +556,90 @@ impl Screen {
                 return;
             }
             // 96 dots an inch at scale 1, so that the system picks the same scale
-            let mm = |v: u32| (v as f64 * 25.4 / (96. * k as f64)) as u16;
-            s.send("Console", "SetUIInfo", &(mm(size.0), mm(size.1), 0i32, 0i32, size.0, size.1));
+            let mm = move |v: u32| (v as f64 * 25.4 / (96. * k as f64)) as u16;
+            if let Some(v) = &*s.imp().vnc.borrow() {
+                return v.ask_size(size.0, size.1);
+            }
+            // as many pictures a second as the monitor here shows
+            let hz = s.native().and_then(|n| n.surface()).and_then(|f| WidgetExt::display(&s).monitor_at_surface(&f)).map_or(0, |m| m.refresh_rate()) as u32;
+            let info = glib::VariantDict::new(None);
+            for (k, v) in [("width_mm", mm(size.0).to_variant()), ("height_mm", mm(size.1).to_variant()), ("width", size.0.to_variant()), ("height", size.1.to_variant()), ("refresh_rate", if hz >= 30_000 { hz } else { 60_000 }.to_variant())] {
+                info.insert_value(k, &v);
+            }
+            let Some(c) = s.imp().console.borrow().clone() else { return };
+            let me = s.downgrade();
+            glib::spawn_future_local(async move {
+                let a = glib::Variant::tuple_from_iter([info.end()]);
+                let r = c.call_future(None, &format!("{ROOT}/Console_0"), "org.qemu.Display1.UIInfo", "Apply", Some(&a), None, gio::DBusCallFlags::NONE, 5000).await;
+                // QEMU before 11
+                if let (Err(_), Some(s)) = (r, me.upgrade()) {
+                    s.send("Console", "SetUIInfo", &(mm(size.0), mm(size.1), 0i32, 0i32, size.0, size.1));
+                }
+            });
         })));
     }
 
     // ---- the connection
 
     pub fn connected(&self) -> bool {
-        self.imp().console.borrow().is_some()
+        self.imp().console.borrow().is_some() || self.imp().vnc.borrow().is_some()
+    }
+
+    /// The screen of a machine elsewhere.
+    pub fn connect_vnc(&self, v: Rc<Vnc>) {
+        self.disconnect();
+        let i = self.imp();
+        i.asked.set((0, 0));
+        i.vnc.replace(Some(v.clone()));
+        v.run(self);
+        let (board, me) = (self.clipboard(), self.downgrade());
+        let id = board.connect_changed(move |_| if let Some(s) = me.upgrade().filter(|s| s.has_focus()) { s.give_text() });
+        i.clipboard.replace(Some((board, id)));
+        if self.has_focus() {
+            self.grab_keys(true);
+        }
+    }
+
+    /// A picture that is drawn into, as VNC does.
+    pub fn draw(&self, size: Option<(usize, usize)>, f: impl FnOnce(&mut Frame) -> Option<(usize, usize)>) {
+        let i = self.imp();
+        if let Some((w, h)) = size {
+            i.frame.replace(Frame::new(w, h));
+            i.strips.take();
+        }
+        let rows = f(&mut i.frame.borrow_mut());
+        if let Some((y, h)) = rows {
+            self.damage(y, h);
+        }
+        if size.is_some() {
+            self.redraw();
+            self.resized();
+            self.ask_size();
+        }
+    }
+
+    /// The other side can change its size after all.
+    pub fn draw_size(&self) {
+        self.imp().asked.set((0, 0));
+        self.ask_size();
+    }
+
+    pub fn pointer_picture(&self, w: i32, h: i32, hot: (i32, i32), d: &[u8]) {
+        if !(1..=512).contains(&w) || !(1..=512).contains(&h) || d.len() < (w * h * 4) as usize {
+            return;
+        }
+        if d.chunks_exact(4).all(|p| p[3] == 0) {
+            return self.set_cursor_from_name(Some("none"));
+        }
+        let t = gdk::MemoryTexture::new(w, h, gdk::MemoryFormat::B8g8r8a8, &glib::Bytes::from(d), w as usize * 4);
+        self.set_cursor(Some(&gdk::Cursor::from_texture(&t, hot.0.clamp(0, w - 1), hot.1.clamp(0, h - 1), None)));
+    }
+
+    /// Text copied in the machine.
+    pub fn take_text(&self, t: String) {
+        // set before: our own change must not go back
+        self.imp().text.replace(Some(t.clone()));
+        self.clipboard().set_text(&t);
     }
 
     pub async fn connect_to(&self, q: &Qmp, clipboard: bool) -> Result<(), String> {
@@ -471,8 +691,12 @@ impl Screen {
         if let Some((c, id)) = i.clipboard.take() {
             c.disconnect(id);
         }
+        if let Some(v) = i.vnc.take() {
+            v.close();
+        }
         i.shared.take();
         i.frame.replace(Frame::default());
+        i.strips.take();
         i.texture.take();
         i.changed.set(false);
         self.set_cursor(None);
@@ -481,6 +705,17 @@ impl Screen {
 
     fn redraw(&self) {
         self.imp().changed.set(true);
+        self.imp().strips.borrow_mut().iter_mut().for_each(|s| *s = None);
+        self.queue_draw();
+    }
+
+    /// Only these rows are new.
+    fn damage(&self, y: usize, h: usize) {
+        let i = self.imp();
+        i.changed.set(true);
+        if h > 0 {
+            i.strips.borrow_mut().iter_mut().skip(y / STRIP).take((y + h - 1) / STRIP - y / STRIP + 1).for_each(|s| *s = None);
+        }
         self.queue_draw();
     }
 
@@ -508,21 +743,23 @@ impl Screen {
 
     fn listen(&self, c: &gio::DBusConnection) -> Result<(), String> {
         let node = gio::DBusNodeInfo::for_xml(LISTENER).map_err(|e| e.to_string())?;
-        let i = node.lookup_interface("org.qemu.Display1.Listener").ok_or("no interface")?;
-        let me = self.downgrade();
-        c.register_object(&format!("{ROOT}/Listener"), &i)
-            .method_call(move |_, _, _, _, method, args, call| {
-                if let Some(s) = me.upgrade() {
-                    s.shown(method, &args, &call);
-                }
-                call.return_value(None);
-            })
-            .property(|_, _, _, _, _| Vec::<String>::new().to_variant())
-            .build().map(drop).map_err(|e| e.to_string())
+        for name in ["org.qemu.Display1.Listener"].into_iter().chain(EXTRA) {
+            let i = node.lookup_interface(name).ok_or("no interface")?;
+            let me = self.downgrade();
+            c.register_object(&format!("{ROOT}/Listener"), &i)
+                .method_call(move |_, _, _, _, method, args, call| {
+                    let ok = me.upgrade().is_none_or(|s| s.shown(method, &args, &call));
+                    // (QEMU then sends the picture itself)
+                    if ok { call.return_value(None) } else { call.return_dbus_error("org.qemu.Display1.Error.Failed", "that picture cannot be used") }
+                })
+                .property(|_, _, _, _, _| EXTRA.map(String::from).to_vec().to_variant())
+                .build().map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     /// QEMU shows something.
-    fn shown(&self, method: &str, a: &glib::Variant, call: &gio::DBusMethodInvocation) {
+    fn shown(&self, method: &str, a: &glib::Variant, call: &gio::DBusMethodInvocation) -> bool {
         let i = self.imp();
         let u = |n: usize| a.child_value(n).get::<u32>().unwrap_or(0);
         let s = |n: usize| a.child_value(n).get::<i32>().unwrap_or(0);
@@ -530,14 +767,14 @@ impl Screen {
             "Scanout" => {
                 let (w, h, data) = (u(0), u(1), a.child_value(4));
                 if w > 16384 || h > 16384 {
-                    return;
+                    return false;
                 }
                 let before = self.size();
                 i.shared.take();
                 i.flipped.set(false);
                 {
                     let mut f = i.frame.borrow_mut();
-                    if (f.width, f.height) != (w as usize, h as usize) {
+                    if f.map.is_some() || (f.width, f.height) != (w as usize, h as usize) {
                         *f = Frame::new(w as usize, h as usize);
                     }
                     f.put(0, 0, w as i32, h as i32, u(2), u(3), data.fixed_array().unwrap_or(&[]));
@@ -550,25 +787,72 @@ impl Screen {
             "Update" => {
                 let data = a.child_value(6);
                 if i.frame.borrow_mut().put(s(0), s(1), s(2), s(3), u(4), u(5), data.fixed_array().unwrap_or(&[])) {
-                    self.redraw();
+                    self.damage(s(1) as usize, s(3) as usize);
                 }
             }
-            "ScanoutDMABUF" => {
-                let n = a.child_value(0).get::<glib::variant::Handle>().map_or(0, |h| h.0);
-                let Some(fd) = call.message().unix_fd_list().and_then(|l| l.get(n).ok()) else { return };
-                if std::env::var_os("SPLASH_VIRTUALS_DEBUG").is_some() {
-                    eprintln!("dmabuf {}x{} stride {} fourcc {:08x} modifier {:?} top {:?} {:?}", u(1), u(2), u(3), u(4), a.child_value(5), a.child_value(6), std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())));
+            "ScanoutMap" => {
+                // (to compare)
+                if std::env::var_os("SPLASH_VIRTUALS_COPY").is_some() {
+                    return false;
                 }
+                let (w, h, stride, format) = (u(2) as usize, u(3) as usize, u(4) as usize, u(5));
+                let Some(fd) = descriptor(call, a.child_value(0).get()) else { return false };
+                if w == 0 || h == 0 || w > 16384 || h > 16384 || stride < w * 2 {
+                    return false;
+                }
+                let Some(m) = Map::new(&fd, u(1) as usize, stride, h, format) else { return false };
                 let before = self.size();
-                // SAFETY: the list gives a copy that is ours
-                let fd = unsafe { OwnedFd::from_raw_fd(std::os::fd::IntoRawFd::into_raw_fd(fd)) };
-                let top_first = a.child_value(6).get().unwrap_or(true);
-                i.shared.replace(Some(Shared { fd, width: u(1), height: u(2), stride: u(3), fourcc: u(4), modifier: a.child_value(5).get().unwrap_or(0), top_first }));
-                i.flipped.set(!top_first);
+                i.shared.take();
+                i.flipped.set(false);
+                // blue first and 4 bytes: as it is. Others are turned around
+                let f = if matches!(format, 0x2002_0888 | 0x2002_8888) && stride >= w * 4 {
+                    i.other.take();
+                    Frame { width: w, height: h, data: vec![], map: Some(Arc::new(m)) }
+                } else {
+                    let mut f = Frame::new(w, h);
+                    if !f.put(0, 0, w as i32, h as i32, stride as u32, format, m.bytes()) {
+                        return false;
+                    }
+                    i.other.replace(Some(m));
+                    f
+                };
+                i.frame.replace(f);
+                i.strips.take();
                 self.redraw();
                 if before != self.size() {
                     self.resized();
                 }
+            }
+            "UpdateMap" => {
+                let (x, y, w, h) = (s(0), s(1), s(2), s(3));
+                let mut f = i.frame.borrow_mut();
+                if x < 0 || y < 0 || w <= 0 || h <= 0 || (y + h) as usize > f.height || (x + w) as usize > f.width {
+                    return true;
+                }
+                if let (None, Some(m)) = (&f.map, &*i.other.borrow()) {
+                    let from = y as usize * m.stride;
+                    let all = f.width as i32;
+                    let _ = f.put(0, y, all, h, m.stride as u32, m.format, &m.bytes()[from..]);
+                }
+                drop(f);
+                self.damage(y as usize, h as usize);
+            }
+            "ScanoutDMABUF" => {
+                let Some(fd) = descriptor(call, a.child_value(0).get()) else { return false };
+                let top_first = a.child_value(6).get().unwrap_or(true);
+                let (w, h) = (u(1), u(2));
+                self.on_card(Shared { planes: vec![(fd, 0, u(3))], width: w, height: h, part: (0, 0, w, h), fourcc: u(4), modifier: a.child_value(5).get().unwrap_or(0), top_first });
+            }
+            "ScanoutDMABUF2" => {
+                let handles: Vec<glib::variant::Handle> = a.child_value(0).iter().filter_map(|v| v.get()).collect();
+                let (offsets, strides): (Vec<u32>, Vec<u32>) = (a.child_value(5).get().unwrap_or_default(), a.child_value(6).get().unwrap_or_default());
+                let planes: Option<Vec<_>> = handles.iter().enumerate().map(|(n, h)| Some((descriptor(call, Some(*h))?, *offsets.get(n)?, *strides.get(n)?))).collect();
+                let Some(planes) = planes.filter(|p| (1..=4).contains(&p.len())) else { return false };
+                let (x, y, w, h, all_w, all_h) = (u(1), u(2), u(3), u(4), u(9), u(10));
+                if w == 0 || h == 0 || x + w > all_w || y + h > all_h {
+                    return false;
+                }
+                self.on_card(Shared { planes, width: all_w, height: all_h, part: (x, y, w, h), fourcc: u(8), modifier: a.child_value(11).get().unwrap_or(0), top_first: a.child_value(12).get().unwrap_or(true) });
             }
             "UpdateDMABUF" => {
                 if let Some(d) = &*i.shared.borrow() {
@@ -585,18 +869,25 @@ impl Screen {
             // (where it is we know: it follows our pointer)
             "MouseSet" if s(2) == 0 => self.set_cursor_from_name(Some("none")),
             "CursorDefine" => {
-                let (w, h, data) = (s(0), s(1), a.child_value(4));
-                let d: &[u8] = data.fixed_array().unwrap_or(&[]);
-                if !(1..=512).contains(&w) || !(1..=512).contains(&h) || d.len() < (w * h * 4) as usize {
-                    return;
-                }
-                if d.chunks_exact(4).all(|p| p[3] == 0) {
-                    return self.set_cursor_from_name(Some("none"));
-                }
-                let t = gdk::MemoryTexture::new(w, h, gdk::MemoryFormat::B8g8r8a8, &glib::Bytes::from(d), w as usize * 4);
-                self.set_cursor(Some(&gdk::Cursor::from_texture(&t, s(2).clamp(0, w - 1), s(3).clamp(0, h - 1), None)));
+                let data = a.child_value(4);
+                self.pointer_picture(s(0), s(1), (s(2), s(3)), data.fixed_array().unwrap_or(&[]));
             }
             _ => {}
+        }
+        true
+    }
+
+    fn on_card(&self, d: Shared) {
+        let i = self.imp();
+        if std::env::var_os("SPLASH_VIRTUALS_DEBUG").is_some() {
+            eprintln!("on the card: {}x{}, part {:?}, {} planes, {:?} {:#x}, top first {}", d.width, d.height, d.part, d.planes.len(), d.fourcc.to_le_bytes().map(char::from), d.modifier, d.top_first);
+        }
+        let before = self.size();
+        i.flipped.set(!d.top_first);
+        i.shared.replace(Some(d));
+        self.redraw();
+        if before != self.size() {
+            self.resized();
         }
     }
 
@@ -636,9 +927,7 @@ impl Screen {
         let r = c.call_future(None, &format!("{ROOT}/Clipboard"), "org.qemu.Display1.Clipboard", "Request", Some(&a), None, gio::DBusCallFlags::NONE, 6000).await;
         if let Some((_, data)) = r.ok().and_then(|r| r.get::<(String, Vec<u8>)>()) {
             let t = String::from_utf8_lossy(&data).trim_end_matches('\0').replace("\r\n", "\n");
-            // set before: our own change must not go back
-            self.imp().text.replace(Some(t.clone()));
-            self.clipboard().set_text(&t);
+            self.take_text(t);
         }
     }
 
@@ -666,7 +955,10 @@ impl Screen {
             if i.text.borrow().as_deref() == Some(t.as_str()) || t.len() > 4 << 20 {
                 return;
             }
-            i.text.replace(Some(t.into()));
+            i.text.replace(Some(t.to_string()));
+            if let Some(v) = &*i.vnc.borrow() {
+                return v.give_text(&t);
+            }
             let n = i.serial.get() + 1;
             i.serial.set(n);
             let c = i.console.borrow().clone();
@@ -675,6 +967,13 @@ impl Screen {
             }
         });
     }
+}
+
+/// A descriptor that came along with a message, ours now.
+fn descriptor(call: &gio::DBusMethodInvocation, n: Option<glib::variant::Handle>) -> Option<OwnedFd> {
+    let fd = call.message().unix_fd_list()?.get(n?.0).ok()?;
+    // SAFETY: the list gives a copy that is ours
+    Some(unsafe { OwnedFd::from_raw_fd(std::os::fd::IntoRawFd::into_raw_fd(fd)) })
 }
 
 /// Two futures at the same time, without a crate for it.

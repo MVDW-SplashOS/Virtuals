@@ -75,6 +75,11 @@ impl New {
         }));
         let me = Rc::downgrade(self);
         own.add(&row("Empty Machine", "To set everything up yourself", Some("computer-symbolic"), move || if let Some(n) = me.upgrade() { n.review(None, Source::Nothing) }));
+        let me = Rc::downgrade(self);
+        own.add(&row("Connect to a Running Machine", "Another QEMU, on this or another computer", Some("network-server-symbolic"), move || if let Some(n) = me.upgrade() {
+            n.dialog.force_close();
+            super::remote::ask(&n.w);
+        }));
         p.add(&own);
 
         let here = download::images(&self.w.app.store.images());
@@ -211,6 +216,8 @@ impl New {
             }
         }
 
+        m.gl = system == System::Linux && host::good_gpu() && host::kvm() == host::Kvm::Ready;
+
         let p = adw::PreferencesPage::new();
         let g = adw::PreferencesGroup::new();
         let name = adw::EntryRow::builder().title("Name").text(&m.name).build();
@@ -242,6 +249,13 @@ impl New {
         for r in [&uefi, &secure, &tpm] {
             g.add(r);
         }
+        let gl = adw::SwitchRow::builder().title("3D Acceleration").subtitle(match host::gpu() {
+            Some(_) if host::good_gpu() => "The machine draws with the graphics card of this computer. For Linux; it cannot be saved while it runs",
+            _ => "There is no graphics card here that is known to work with it",
+        }).active(m.gl).build();
+        let graphics = adw::PreferencesGroup::builder().title("Graphics").build();
+        graphics.add(&gl);
+        p.add(&graphics);
         uefi.bind_property("active", &secure, "sensitive").sync_create().build();
         p.add(&g);
         let (s, t) = (secure.clone(), tpm.clone());
@@ -268,6 +282,7 @@ impl New {
             m.firmware = if uefi.is_active() { Firmware::Uefi } else { Firmware::Bios };
             m.secure_boot = secure.is_active() && uefi.is_active();
             m.tpm = tpm.is_active();
+            m.gl = gl.is_active();
             b.set_sensitive(false);
             b.set_label("Creating…");
             let (from, gb, b) = (from.clone(), size.value() as u32, b.clone());

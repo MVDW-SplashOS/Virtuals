@@ -12,7 +12,8 @@ the settings of VirtualBox and virt-manager in the properties of a machine.
 | Start | UEFI or BIOS, Secure Boot with the keys of Microsoft, TPM 2.0, chipset, order |
 | Disks | VirtIO, SATA, NVMe, SCSI, USB; cache, larger, export; discs to change while it runs |
 | Network | NAT with forwarded ports, bridged, private between machines, only this computer; several cards |
-| Screen | The system gets the size of the window; full screen; 3D (VirtIO, experimental) |
+| Screen | The system gets the size of the window; full screen; OpenGL and Vulkan on the graphics card of this computer |
+| Elsewhere | Connects to another QEMU, here or on another computer: VNC or its control socket, also through SSH |
 | Sharing | Copied text, a folder, USB devices |
 | Snapshots | Of a running machine with everything open in it, or of one that is off |
 | For those who know it | Own options for QEMU, its monitor, the command, the logs |
@@ -38,12 +39,31 @@ Downloads are in `images` next to it.
 | `src/run.rs` | starting, following and ending it; snapshots, USB |
 | `src/qmp.rs` | talking to QEMU |
 | `src/display.rs` | its screen, keyboard, pointer and copied text: the D-Bus display of QEMU |
+| `src/vnc.rs`, `src/remote.rs` | the screens of other QEMUs, and how to get there |
 | `src/firmware.rs` | the memory of UEFI, with the keys of Secure Boot |
 | `src/disk.rs`, `src/store.rs` | disks and the folders of the machines |
 | `src/catalog.rs`, `data/systems.json` | systems to download |
 | `src/download.rs` | downloading and checking |
 | `src/helper.rs` | the only part that runs as root, through polkit: lends a USB device or a place on a network card |
 | `src/gui/` | the windows |
+
+## 3D
+
+A machine draws with the graphics card of this computer, while this computer
+goes on using it: no card is given away. Linux has the driver for that
+(virtio-gpu), and its Mesa sends out what programs draw:
+
+| In the machine | How |
+|---|---|
+| virgl | OpenGL as commands, for every card and every Linux |
+| venus | Vulkan as commands |
+| native | the driver of the real card itself (radeonsi, radv; iris, anv), nearly as fast as outside. AMD and Intel, experimental |
+
+The picture never leaves the card: QEMU hands it over as a dmabuf and GTK shows
+it. SplashOS has all three, inside and outside. New Linux machines have 3D on when
+there is a card that is known to work. A machine with it cannot be saved while it
+runs, because nobody can save what is on the card. Without 3D the picture is in
+memory that QEMU and Virtuals share.
 
 There is no libvirt and no SPICE: QEMU runs as the user, one process for each
 machine.

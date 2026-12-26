@@ -35,12 +35,17 @@ impl Qmp {
     pub async fn connect(socket: &Path) -> Result<Rc<Qmp>, String> {
         let client = gio::SocketClient::new();
         let connection = client.connect_future(&gio::UnixSocketAddress::new(socket)).await.map_err(|e| e.to_string())?;
+        Qmp::over(connection, vec![]).await
+    }
+
+    /// `ahead`: what QEMU said already.
+    pub async fn over(connection: gio::SocketConnection, ahead: Vec<u8>) -> Result<Rc<Qmp>, String> {
         let q = Rc::new(Qmp { connection, next: Cell::new(1), waiting: RefCell::default(), listener: RefCell::default(), closed: Cell::new(false) });
         let input = q.connection.input_stream();
         let weak = Rc::downgrade(&q);
         glib::spawn_future_local(async move {
             // (read_line_future of glib-rs aborts the program at the end)
-            let mut rest: Vec<u8> = vec![];
+            let mut rest = ahead;
             while let Ok(bytes) = input.read_bytes_future(1 << 16, glib::Priority::DEFAULT).await {
                 if bytes.is_empty() {
                     break;

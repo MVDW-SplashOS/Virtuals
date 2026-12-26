@@ -105,6 +105,11 @@ pub fn helper() -> PathBuf {
     std::env::var_os("SPLASH_VIRTUALS_QEMU").map(|p| Path::new(&p).join("libexec/splash-virtuals-helper")).filter(|p| p.exists()).unwrap_or_else(|| "/usr/libexec/splash-virtuals-helper".into())
 }
 
+/// Of virglrenderer: Vulkan is drawn by a process of its own.
+pub fn render_server() -> Option<PathBuf> {
+    std::env::var_os("SPLASH_VIRTUALS_QEMU").map(|p| Path::new(&p).join("libexec/virgl_render_server")).filter(|p| p.exists())
+}
+
 /// What starts this app again, for a desktop file.
 pub fn own_command() -> String {
     match std::env::var("APPIMAGE") {
@@ -162,6 +167,25 @@ fn usb_in(dir: &Path) -> Vec<UsbDevice> {
     }).collect();
     all.sort_by_key(|u| (u.bus, u.device));
     all
+}
+
+/// The driver of the first graphics card that can draw for a machine.
+pub fn gpu() -> Option<String> {
+    let mut v: Vec<PathBuf> = fs::read_dir("/sys/class/drm").into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("renderD"))).collect();
+    v.sort();
+    v.iter().filter(|p| fs::OpenOptions::new().read(true).write(true).open(Path::new("/dev/dri").join(p.file_name().unwrap())).is_ok())
+        .find_map(|p| Some(fs::read_link(p.join("device/driver")).ok()?.file_name()?.to_string_lossy().into_owned()))
+}
+
+/// Whether 3D is on for new machines. Not in a machine without 3D itself: its
+/// "card" is only a screen. NVIDIA's own driver does not share its pictures.
+pub fn good_gpu() -> bool {
+    matches!(gpu().as_deref(), Some("amdgpu" | "radeon" | "i915" | "xe" | "nouveau"))
+}
+
+/// Whether the driver of the card here can be used in a machine.
+pub fn native_gpu() -> bool {
+    matches!(gpu().as_deref(), Some("amdgpu" | "i915"))
 }
 
 /// Real network cards, those a machine can share, with a mark for Wi-Fi.

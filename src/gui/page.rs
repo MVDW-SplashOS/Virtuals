@@ -3,7 +3,7 @@
 use super::mainwin::{self, Window};
 use super::widgets;
 use crate::disk;
-use crate::display::{combinations, Screen};
+use crate::display::Screen;
 use crate::host;
 use crate::model::*;
 use crate::run::{State, Vm};
@@ -67,35 +67,13 @@ impl Page {
         let p = Rc::new(Page { w: Rc::downgrade(w), vm: v.clone(), page, view, title, stack, screen, off, wait, bar, banner, more, tools, connecting: Cell::new(false), seen: RefCell::default() });
 
         let weak = Rc::downgrade(&p);
-        keys.set_create_popup_func(move |b| if let Some(p) = weak.upgrade() { b.set_popover(Some(&p.key_list())) });
+        keys.set_create_popup_func(move |b| if let Some(p) = weak.upgrade() { b.set_popover(Some(&widgets::key_list(&p.screen))) });
         let weak = Rc::downgrade(&p);
         devices.set_create_popup_func(move |b| if let Some(p) = weak.upgrade() { b.set_popover(Some(&p.device_list())) });
         let vm = v.clone();
         load.set_create_popup_func(move |b| b.set_popover(Some(&activity(&vm))));
 
-        // on the full screen the bar comes down at the top edge
-        let weak = Rc::downgrade(&p);
-        let m = gtk::EventControllerMotion::builder().propagation_phase(gtk::PropagationPhase::Capture).build();
-        m.connect_motion(move |_, _, y| if let Some(p) = weak.upgrade() {
-            if p.view.is_extend_content_to_top_edge() {
-                let on = p.view.reveals_top_bars();
-                if !on && y < 2. || on && y > 80. {
-                    p.view.set_reveal_top_bars(!on);
-                }
-            }
-        });
-        p.view.add_controller(m);
-        // F11 is ours, before the system gets it
-        let k = gtk::EventControllerKey::builder().propagation_phase(gtk::PropagationPhase::Capture).build();
-        let weak = Rc::downgrade(w);
-        k.connect_key_pressed(move |_, key, _, state| match weak.upgrade() {
-            Some(w) if key == gdk::Key::F11 && !state.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK | gdk::ModifierType::SHIFT_MASK) => {
-                let _ = gtk::prelude::WidgetExt::activate_action(&w.window, "win.fullscreen", None);
-                glib::Propagation::Stop
-            }
-            _ => glib::Propagation::Proceed,
-        });
-        p.view.add_controller(k);
+        edges(&p.view, w);
         let weak = Rc::downgrade(&p);
         p.screen.watch_size(move || if let Some(p) = weak.upgrade() { p.words() });
         let weak = p.w.clone();
@@ -256,29 +234,6 @@ impl Page {
         gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&c).build().upcast()
     }
 
-    fn key_list(self: &Rc<Self>) -> gtk::Popover {
-        let b = gtk::Box::builder().orientation(gtk::Orientation::Vertical).build();
-        let pop = gtk::Popover::builder().child(&b).css_classes(["menu"]).build();
-        for (name, keys) in combinations() {
-            let i = gtk::Button::builder().label(name).css_classes(["flat"]).build();
-            if let Some(l) = i.child().and_downcast::<gtk::Label>() {
-                l.set_halign(gtk::Align::Start);
-            }
-            let (p, pop) = (Rc::downgrade(self), pop.downgrade());
-            i.connect_clicked(move |_| {
-                if let Some(pop) = pop.upgrade() {
-                    pop.popdown();
-                }
-                if let Some(p) = p.upgrade() {
-                    p.screen.press(&keys);
-                    p.screen.grab_focus();
-                }
-            });
-            b.append(&i);
-        }
-        pop
-    }
-
     /// Discs to change and USB devices to lend, while it runs.
     fn device_list(self: &Rc<Self>) -> gtk::Popover {
         let page = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(18).margin_top(12).margin_bottom(12).margin_start(12).margin_end(12).build();
@@ -350,6 +305,30 @@ impl Page {
             w.toast(&e);
         }
     }
+}
+
+/// F11, and on the full screen the bar that comes down at the top edge.
+pub fn edges(view: &adw::ToolbarView, w: &Rc<Window>) {
+    let weak = view.downgrade();
+    let m = gtk::EventControllerMotion::builder().propagation_phase(gtk::PropagationPhase::Capture).build();
+    m.connect_motion(move |_, _, y| if let Some(v) = weak.upgrade().filter(|v| v.is_extend_content_to_top_edge()) {
+        let on = v.reveals_top_bars();
+        if !on && y < 2. || on && y > 80. {
+            v.set_reveal_top_bars(!on);
+        }
+    });
+    view.add_controller(m);
+    // F11 is ours, before the system gets it
+    let k = gtk::EventControllerKey::builder().propagation_phase(gtk::PropagationPhase::Capture).build();
+    let weak = Rc::downgrade(w);
+    k.connect_key_pressed(move |_, key, _, state| match weak.upgrade() {
+        Some(w) if key == gdk::Key::F11 && !state.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK | gdk::ModifierType::SHIFT_MASK) => {
+            let _ = gtk::prelude::WidgetExt::activate_action(&w.window, "win.fullscreen", None);
+            glib::Propagation::Stop
+        }
+        _ => glib::Propagation::Proceed,
+    });
+    view.add_controller(k);
 }
 
 /// Asks for a file; None when nothing was chosen.

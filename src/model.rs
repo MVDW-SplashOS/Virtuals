@@ -184,6 +184,8 @@ pub struct Machine {
     pub nics: Vec<Nic>,
     pub video: Video,
     pub gl: bool,
+    /// the driver of the real graphics card in the machine, instead of virgl and Venus
+    pub native: bool,
     pub fit: bool,
     pub clipboard: bool,
     pub sound: bool,
@@ -193,6 +195,8 @@ pub struct Machine {
     pub share_read_only: bool,
     pub autostart: bool,
     pub extra: String,
+    /// also a VNC screen, at this port of this computer only
+    pub vnc: Option<u16>,
     pub fetch: Option<Fetch>,
     /// saved while it was running: goes on from there
     pub saved: bool,
@@ -203,8 +207,8 @@ impl Default for Machine {
         Machine {
             id: String::new(), name: String::new(), notes: String::new(), system: System::Linux, from: String::new(), memory: 4096, cpus: 2, threads: 1,
             sockets: 1, cpu: String::new(), nested: false, firmware: Firmware::Uefi, secure_boot: false, tpm: false, chipset: Chipset::Q35, local_time: false,
-            drives: vec![], boot_disc: true, nics: vec![], video: Video::Virtio, gl: false, fit: true, clipboard: true, sound: true, microphone: false,
-            usb: vec![], share: None, share_read_only: false, autostart: false, extra: String::new(), fetch: None, saved: false,
+            drives: vec![], boot_disc: true, nics: vec![], video: Video::Virtio, gl: false, native: false, fit: true, clipboard: true, sound: true, microphone: false,
+            usb: vec![], share: None, share_read_only: false, autostart: false, extra: String::new(), vnc: None, fetch: None, saved: false,
         }
     }
 }
@@ -269,6 +273,9 @@ impl Machine {
         }
         if self.cpus == 0 || self.threads == 0 || self.sockets == 0 || self.cpus % (self.threads * self.sockets) != 0 {
             p.push("The processors do not divide over the sockets and threads".into());
+        }
+        if self.vnc.is_some() && self.gl {
+            p.push("Reaching the machine from elsewhere does not go with 3D acceleration".into());
         }
         for (i, n) in self.nics.iter().enumerate() {
             if !valid_mac(&n.mac) {

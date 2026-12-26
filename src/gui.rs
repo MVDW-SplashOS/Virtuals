@@ -4,6 +4,7 @@ pub mod mainwin;
 pub mod new;
 pub mod page;
 pub mod props;
+pub mod remote;
 pub mod snapshots;
 pub mod widgets;
 
@@ -79,6 +80,11 @@ pub fn command(app: &adw::Application, args: &[String], cwd: Option<PathBuf>) {
                 return;
             }
             f if !f.starts_with("--") => {
+                if f.starts_with("vnc://") {
+                    let w = a.show();
+                    remote::open(&w, crate::remote::Place { name: f[6..].into(), address: f.into(), ..Default::default() }, false);
+                    return;
+                }
                 let p = match f.strip_prefix("file://") {
                     Some(_) => gio::File::for_uri(f).path().unwrap_or_default(),
                     None => cwd.clone().unwrap_or_default().join(f),

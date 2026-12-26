@@ -34,7 +34,7 @@ jobs:
             ca-certificates curl git build-essential ninja-build meson pkg-config xz-utils bzip2 file patchelf zsync \
             python3 python3-venv flex bison libgtk-4-dev libadwaita-1-dev libglib2.0-bin adwaita-icon-theme hicolor-icon-theme \
             libslirp-dev libfdt-dev libusb-1.0-0-dev libseccomp-dev libgnutls28-dev libepoxy-dev libgbm-dev \
-            libvirglrenderer-dev libspice-protocol-dev libpipewire-0.3-dev libpulse-dev libcap-ng-dev libattr1-dev \
+            libvulkan-dev libva-dev libdrm-dev python3-yaml python3-mako libspice-protocol-dev libpipewire-0.3-dev libpulse-dev libcap-ng-dev libattr1-dev \
             libpixman-1-dev zlib1g-dev libzstd-dev swtpm xvfb xauth dbus
 
       - name: Checkout the sources
@@ -103,6 +103,8 @@ jobs:
           ./Virtuals-x86_64.AppImage --appimage-extract > /dev/null
           export SPLASH_VIRTUALS_QEMU="$PWD/squashfs-root/usr/lib/virtuals-qemu"
           "$SPLASH_VIRTUALS_QEMU/bin/qemu-system-x86_64" --version
+          "$SPLASH_VIRTUALS_QEMU/bin/qemu-system-x86_64" -M none -device virtio-vga-gl,help | grep -E "venus|drm_native"
+          ldd "$SPLASH_VIRTUALS_QEMU/libexec/virgl_render_server" "$SPLASH_VIRTUALS_QEMU"/lib/qemu/hw-display-virtio-gpu-gl.so | grep "not found" && exit 1
           cargo test --offline --lib --bins
           export XDG_RUNTIME_DIR="$(mktemp -d)" GSK_RENDERER=cairo ADW_DISABLE_PORTAL=1 GTK_A11Y=none
           chmod 700 "$XDG_RUNTIME_DIR"

@@ -18,6 +18,8 @@ pub struct Place {
     pub usb: Vec<(u32, u32)>,
     /// wait before the first instruction: a saved state is loaded first
     pub hold: bool,
+    /// a card whose own driver can go into the machine
+    pub native: bool,
 }
 
 pub const SAVED: &str = "saved-state";
@@ -78,12 +80,18 @@ pub fn command(m: &Machine, at: &Place) -> Vec<String> {
 
     arg("name", format!("guest={},debug-threads=on", esc(&m.name)));
     arg("uuid", m.id.clone());
+    let gl = m.gl && m.video == Video::Virtio;
+    // memory of the card in the machine: OpenGL 4.6, Vulkan and native drivers
+    let shares = gl && at.kvm && q35;
     let mut machine = format!("{},vmport=off,hpet=off", if q35 { "q35" } else { "pc" });
     if secure {
         machine += ",smm=on";
     }
     if uefi {
         machine += ",pflash0=code,pflash1=vars";
+    }
+    if gl {
+        machine += ",memory-backend=ram";
     }
     arg("machine", machine);
     arg("accel", if at.kvm { "kvm" } else { "tcg,thread=multi" }.into());
@@ -109,6 +117,10 @@ pub fn command(m: &Machine, at: &Place) -> Vec<String> {
     arg("cpu", cpu);
     let (s, t) = (m.sockets.max(1), m.threads.max(1));
     arg("smp", format!("cpus={},sockets={s},cores={},threads={t}", m.cpus, (m.cpus / (s * t)).max(1)));
+    if gl {
+        // pictures of the system go to the graphics card without copying
+        arg("object", format!("memory-backend-memfd,id=ram,size={}M,share=on", m.memory));
+    }
     arg("m", format!("size={}M", m.memory));
 
     arg("nodefaults", String::new());
@@ -206,9 +218,23 @@ pub fn command(m: &Machine, at: &Place) -> Vec<String> {
     }
 
     // ---- the screen, keyboard, sound
-    arg("display", format!("dbus,p2p=on,gl={}", if m.gl && m.video == Video::Virtio { "on" } else { "off" }));
+    arg("display", format!("dbus,p2p=on,gl={}", if gl { "on" } else { "off" }));
+    if let Some(port) = m.vnc.filter(|p| *p >= 5900) {
+        arg("vnc", format!("127.0.0.1:{}", port - 5900));
+    }
     match m.video {
-        Video::Virtio => dev.push(json!({"driver": if m.gl { "virtio-vga-gl" } else { "virtio-vga" }, "id": "video", "xres": 1280, "yres": 800})),
+        Video::Virtio => {
+            let mut v = json!({"driver": if gl { "virtio-vga-gl" } else { "virtio-vga" }, "id": "video", "xres": 1280, "yres": 800});
+            if shares {
+                v["blob"] = json!(true);
+                v["hostmem"] = json!("4G");
+                v["venus"] = json!(true);
+                // the system takes the best it knows; one without the driver uses
+                // virgl. With another card here the machine would have no screen
+                v["drm_native_context"] = json!(m.native && at.native);
+            }
+            dev.push(v);
+        }
         Video::Vga => dev.push(json!({"driver": "VGA", "id": "video", "vgamem_mb": 64, "xres": 1280, "yres": 800})),
         Video::Vmware => dev.push(json!({"driver": "vmware-svga", "id": "video"})),
         Video::None => {}
@@ -255,8 +281,8 @@ pub fn command(m: &Machine, at: &Place) -> Vec<String> {
     arg("qmp", format!("unix:{},server=on,wait=off", esc(at.run.join("qmp"))));
     arg("pidfile", at.run.join("pid").to_string_lossy().into());
     // a system that breaks out of QEMU finds little it may do; the server of
-    // the shared folder is a program of its own
-    let spawns = windows && m.share.is_some();
+    // the shared folder and the one that draws Vulkan are programs of their own
+    let spawns = windows && m.share.is_some() || shares;
     arg("sandbox", format!("on,obsolete=deny,elevateprivileges=deny,spawn={},resourcecontrol=deny", if spawns { "allow" } else { "deny" }));
     a.retain(|s| !s.is_empty());
     if at.hold {
@@ -313,7 +339,7 @@ mod tests {
     use super::*;
 
     fn place() -> Place {
-        Place { dir: "/m/a,b".into(), run: "/run/x".into(), firmware: "/fw".into(), kvm: true, smbd: true, taps: vec![], usb: vec![(1, 4)], hold: false }
+        Place { dir: "/m/a,b".into(), run: "/run/x".into(), firmware: "/fw".into(), kvm: true, smbd: true, taps: vec![], usb: vec![(1, 4)], hold: false, native: true }
     }
 
     #[test]
@@ -353,6 +379,25 @@ mod tests {
         // without SMM the firmware would not start
         m.chipset = Chipset::I440fx;
         assert!(!command(&m, &place()).join(" ").contains("secure-code"));
+    }
+
+    #[test]
+    fn three_d() {
+        let mut m = Machine::suggest("G", System::Linux, 16384, 8);
+        let mut at = place();
+        assert!(!command(&m, &at).join(" ").contains("venus"));
+        m.gl = true;
+        m.native = true;
+        let all = command(&m, &at).join(" ");
+        for w in [r#""venus":true"#, r#""drm_native_context":true"#, r#""hostmem":"4G""#, "memory-backend=ram", "gl=on", "spawn=allow"] {
+            assert!(all.contains(w), "{w}: {all}");
+        }
+        at.native = false;
+        assert!(command(&m, &at).join(" ").contains(r#""drm_native_context":false"#));
+        // the memory of a card needs KVM
+        at.kvm = false;
+        let all = command(&m, &at).join(" ");
+        assert!(all.contains("virtio-vga-gl") && !all.contains("venus") && all.contains("spawn=deny"));
     }
 
     #[test]

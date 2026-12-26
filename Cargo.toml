@@ -26,12 +26,14 @@ path = "tests/gui.rs"
 harness = false
 
 [dependencies]
-gtk = { package = "gtk4", version = "0.9", features = ["v4_14"] }
+gtk = { package = "gtk4", version = "0.9", features = ["v4_16"] }
 adw = { package = "libadwaita", version = "0.7", features = ["v1_5"] }
 glib = { version = "0.20", features = ["v2_68"] }
+des = "0.8"
+flate2 = "1"
 futures-channel = "0.3"
 regex-lite = "0.1"
-rustix = { version = "1", features = ["net", "fs", "process"] }
+rustix = { version = "1", features = ["net", "fs", "process", "mm"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

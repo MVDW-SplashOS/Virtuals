@@ -28,6 +28,20 @@ pub const ALT: u32 = 56;
 pub const DELETE: u32 = 211;
 pub const SUPER: u32 = 219;
 pub const PRINT: u32 = 84;
+/// The X11 name of these keys, for servers that only know those.
+pub fn symbol(q: u32) -> gtk::gdk::Key {
+    use gtk::gdk::Key;
+    match q {
+        CTRL => Key::Control_L,
+        ALT => Key::Alt_L,
+        DELETE => Key::Delete,
+        SUPER => Key::Super_L,
+        PRINT => Key::Print,
+        14 => Key::BackSpace,
+        _ => F.iter().position(|f| *f == q).map_or(Key::VoidSymbol, |i| [Key::F1, Key::F2, Key::F3, Key::F4, Key::F5, Key::F6, Key::F7, Key::F8, Key::F9, Key::F10, Key::F11, Key::F12][i]),
+    }
+}
+
 /// F1 to F12
 pub const F: [u32; 12] = [59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 87, 88];
 

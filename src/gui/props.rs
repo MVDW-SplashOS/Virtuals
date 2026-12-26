@@ -516,7 +516,14 @@ impl Props {
         let m = self.v.machine.borrow().clone();
         let g = group("Screen", "");
         g.add(&self.combo("Video Card", "", &[(Video::Virtio, "VirtIO"), (Video::Vga, "Standard VGA"), (Video::Vmware, "VMware"), (Video::None, "None")], m.video, |m, v| m.video = v));
-        g.add(&self.switch("3D Acceleration", "Experimental. Uses the graphics card of this computer, for Linux with VirtIO video", m.gl, |m, on| m.gl = on));
+        let gl = self.switch("3D Acceleration", "OpenGL and Vulkan on the graphics card of this computer, for Linux with VirtIO video. Such a machine cannot be saved while it runs", m.gl, |m, on| m.gl = on);
+        let native = self.switch("Native Graphics Driver", "Experimental and the fastest, for AMD and Intel. Linux in the machine uses the driver of the real card, when its Mesa has that", m.native, |m, on| m.native = on);
+        gl.set_subtitle_lines(0);
+        native.set_subtitle_lines(0);
+        native.set_visible(host::native_gpu());
+        gl.bind_property("active", &native, "sensitive").sync_create().build();
+        g.add(&gl);
+        g.add(&native);
         g.add(&self.switch("Follow the Window", "The screen of the system gets the size of the window", m.fit, |m, on| m.fit = on));
         page.add(&g);
         let g = group("Sound", "");
@@ -595,6 +602,16 @@ impl Props {
         });
         g.add(&e);
         page.add(&g);
+        let g = group("Reach It from Elsewhere", "");
+        let used: Vec<u16> = self.w.app.vms.borrow().iter().filter(|v| !Rc::ptr_eq(v, &self.v)).filter_map(|v| v.machine.borrow().vnc).collect();
+        let now = self.v.machine.borrow().vnc;
+        let port = now.or_else(|| (5901..5999).find(|p| !used.contains(p))).unwrap_or(5901);
+        let me = glib::user_name().to_string_lossy().into_owned();
+        let r = self.switch("Screen for Another Computer", &format!("In Virtuals there: New Machine, Connect to a Running Machine, address localhost:{port}, through SSH as {me}@{}. Not with 3D acceleration", glib::host_name()), now.is_some(), move |m, on| m.vnc = on.then_some(port));
+        r.set_subtitle_lines(0);
+        r.set_subtitle_selectable(true);
+        g.add(&r);
+        page.add(&g);
         let g = group("Command", "What starts this machine");
         let copy = icon("edit-copy-symbolic", "Copy");
         let p = self.clone();
@@ -621,7 +638,7 @@ impl Props {
         let m = self.v.machine.borrow();
         let place = qemu::Place {
             dir: self.v.dir(), run: self.v.store.runtime(&m.id), firmware: host::firmware_dir().unwrap_or_else(|| "/usr/share/qemu".into()), kvm: host::kvm() == host::Kvm::Ready,
-            smbd: std::path::Path::new("/usr/sbin/smbd").exists(), taps: vec![], usb: vec![], hold: false,
+            smbd: std::path::Path::new("/usr/sbin/smbd").exists(), taps: vec![], usb: vec![], hold: false, native: host::native_gpu(),
         };
         self.command.set_label(&qemu::shown(&host::program("qemu-system-x86_64").unwrap_or_else(|| "qemu-system-x86_64".into()), &qemu::command(&m, &place)));
     }

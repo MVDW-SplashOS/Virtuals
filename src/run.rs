@@ -58,6 +58,8 @@ pub struct Vm {
     pub load: RefCell<Load>,
     /// what is asked for is not what runs
     pub stale: Cell<bool>,
+    /// what runs now has 3D
+    three_d: Cell<bool>,
     pid: Cell<u32>,
     watchers: RefCell<Vec<Rc<dyn Fn(&Rc<Vm>)>>>,
     pub trouble: RefCell<Option<Rc<dyn Fn(&Rc<Vm>, &str)>>>,
@@ -69,7 +71,7 @@ impl Vm {
     pub fn new(store: &Store, machine: Machine) -> Rc<Vm> {
         Rc::new(Vm {
             store: store.clone(), machine: RefCell::new(machine), state: RefCell::new(State::Off), qmp: RefCell::default(), load: RefCell::default(), stale: Cell::new(false),
-            pid: Cell::new(0), watchers: RefCell::default(), trouble: RefCell::default(), lent: RefCell::default(),
+            three_d: Cell::new(false), pid: Cell::new(0), watchers: RefCell::default(), trouble: RefCell::default(), lent: RefCell::default(),
         })
     }
 
@@ -218,13 +220,16 @@ impl Vm {
         }
         let place = Place {
             dir: dir.clone(), run: run.clone(), kvm, firmware: host::firmware_dir().ok_or("The firmware of QEMU is not installed")?, usb,
-            smbd: std::path::Path::new("/usr/sbin/smbd").exists(), taps: taps.iter().map(|(i, f)| (*i, f.as_raw_fd())).collect(), hold: state.is_some(),
+            smbd: std::path::Path::new("/usr/sbin/smbd").exists(), taps: taps.iter().map(|(i, f)| (*i, f.as_raw_fd())).collect(), hold: state.is_some(), native: host::native_gpu(),
         };
         let args = qemu::command(&m, &place);
         let log = fs::File::create(dir.join("qemu.log")).map_err(|e| e.to_string())?;
         let mut c = Command::new(&program);
         // (its own group: Ctrl+C in a terminal is for the app)
         c.args(&args).current_dir(&dir).stdin(Stdio::null()).stdout(log.try_clone().map_err(|e| e.to_string())?).stderr(log).process_group(0);
+        if let Some(p) = host::render_server() {
+            c.env("RENDER_SERVER_EXEC_PATH", p);
+        }
         let child = c.spawn().map_err(|e| format!("QEMU did not start: {e}"))?;
         drop(taps);
         self.pid.set(child.id());
@@ -292,6 +297,8 @@ impl Vm {
         }
         self.qmp.replace(Some(q));
         self.load.take();
+        let cmd = fs::read(format!("/proc/{}/cmdline", self.pid.get())).unwrap_or_default();
+        self.three_d.set(String::from_utf8_lossy(&cmd).contains("virtio-vga-gl"));
         self.set(if status["running"] == true { State::Running } else { State::Paused });
         self.measure();
         Ok(())
@@ -476,6 +483,9 @@ impl Vm {
         let f = self.files();
         if !f.iter().any(|f| f.0 != "vars") {
             return Err("There is no disk to make a snapshot of".into());
+        }
+        if self.state().on() && self.three_d.get() {
+            return Err("A running machine with 3D acceleration cannot be saved: what is on the graphics card stays there. Shut it down first, or switch 3D off".into());
         }
         match f.iter().find(|f| qemu::format(&f.1) != "qcow2") {
             Some(f) => Err(format!("{} cannot hold snapshots; only disks in the format qcow2 can", f.1.file_name().unwrap_or_default().to_string_lossy())),

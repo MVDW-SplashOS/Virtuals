@@ -64,7 +64,7 @@ libraries() {
     dir=$1
     shift
     for f in "$@"; do ldd "$f" | awk '/=> \// {print $1, $3}'; done | sort -u | while read -r name path; do
-        grep -qxF "$name" "$skip" || cp -L "$path" "$dir/$name"
+        grep -qxF "$name" "$skip" || [ -e "$dir/$name" ] || cp -L "$path" "$dir/$name"
     done
     chmod 755 "$dir"/*
     # found from where they are: nothing leaks into programs the app opens
@@ -72,7 +72,10 @@ libraries() {
 }
 libraries "$app/usr/lib/virtuals" "$app/usr/bin/splash-virtuals"
 patchelf --set-rpath '$ORIGIN/../lib/virtuals' "$app/usr/bin/splash-virtuals"
-libraries "$vm/lib/virtuals" "$vm"/bin/* "$vm"/lib/qemu/*.so
+# (our own virglrenderer is there already; it opens the loader of Vulkan by name)
+cp -L "$(ldconfig -p | awk '/libvulkan.so.1 .*x86-64/ {print $NF; exit}')" "$vm/lib/virtuals/"
+LD_LIBRARY_PATH="$vm/lib/virtuals" libraries "$vm/lib/virtuals" "$vm"/bin/* "$vm"/lib/qemu/*.so "$vm/libexec/virgl_render_server" "$vm/lib/virtuals/libvirglrenderer.so.1"
+patchelf --set-rpath '$ORIGIN/../lib/virtuals' "$vm/libexec/virgl_render_server"
 patchelf --set-rpath '$ORIGIN/../lib/virtuals' "$vm"/bin/*
 patchelf --set-rpath '$ORIGIN/../virtuals' "$vm"/lib/qemu/*.so
 # another build is another folder on the computer
