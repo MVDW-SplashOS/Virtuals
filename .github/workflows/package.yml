@@ -1,6 +1,8 @@
-# Packages splash_virtuals for SplashBuilder: proves that the offline build works,
-# puts the sources and the vendored crates in one tarball, and publishes it
-# as a pre-release (v<version>). Runs on every push to main.
+# Runs on every push to main. Packages splash_virtuals for SplashBuilder: proves
+# that the offline build works and puts the sources and the vendored crates in
+# one tarball. For other Linux systems it makes Virtuals-x86_64.AppImage, with a
+# QEMU of its own (packaging/appimage), and tests the app with that QEMU in real
+# windows. Both go on the pre-release v<version>.
 name: package splash_virtuals
 
 on:
@@ -14,10 +16,27 @@ on:
 permissions:
   contents: write
 
+# the newest push is the one on the release
+concurrency:
+  group: package
+  cancel-in-progress: true
+
 jobs:
   package:
     runs-on: ubuntu-24.04
+    # GTK and libadwaita as in SplashOS, not those of Ubuntu 24.04
+    container: debian:trixie
     steps:
+      - name: Install the build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential ninja-build meson pkg-config xz-utils bzip2 file patchelf zsync \
+            python3 python3-venv flex bison libgtk-4-dev libadwaita-1-dev libglib2.0-bin adwaita-icon-theme hicolor-icon-theme \
+            libslirp-dev libfdt-dev libusb-1.0-0-dev libseccomp-dev libgnutls28-dev libepoxy-dev libgbm-dev \
+            libvirglrenderer-dev libspice-protocol-dev libpipewire-0.3-dev libpulse-dev libcap-ng-dev libattr1-dev \
+            libpixman-1-dev zlib1g-dev libzstd-dev swtpm xvfb xauth dbus
+
       - name: Checkout the sources
         uses: actions/checkout@v4
 
@@ -27,11 +46,6 @@ jobs:
           ver="$(sed -n 's/^version *= *"\(.*\)".*$/\1/p' Cargo.toml | head -n1)"
           echo "version=$ver" >> "$GITHUB_OUTPUT"
           echo "package version: $ver"
-
-      - name: Install the GTK4/libadwaita dev libraries (verification build)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgtk-4-dev libadwaita-1-dev
 
       - name: Set up the rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -52,10 +66,39 @@ jobs:
           mkdir -p "stage/$pkg"
           cp -r Cargo.toml Cargo.lock README.md src data examples .cargo vendor "stage/$pkg/"
           # the build recipe, as in every repacked package
-          cp -r packaging/. "stage/$pkg/"
+          cp -r packaging/manifest.yml packaging/build "stage/$pkg/"
           tar --owner=0 --group=0 --numeric-owner \
               -cJf "$pkg.tar.xz" -C stage "$pkg"
           echo "tarball=$pkg.tar.xz" >> "$GITHUB_OUTPUT"
+
+      - name: Cache QEMU
+        id: qemu
+        uses: actions/cache@v4
+        with:
+          path: qemu-dist
+          key: qemu-${{ hashFiles('packaging/appimage/build-qemu.sh') }}
+
+      - name: QEMU
+        if: steps.qemu.outputs.cache-hit != 'true'
+        run: packaging/appimage/build-qemu.sh qemu-dist
+
+      - name: AppImage
+        run: |
+          curl -fsSL --retry 3 -o appimagetool \
+              https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool
+          APPIMAGE_EXTRACT_AND_RUN=1 APPIMAGETOOL="$PWD/appimagetool" \
+              packaging/appimage/build-appimage.sh qemu-dist Virtuals-x86_64.AppImage
+
+      - name: Tests, with the QEMU of the AppImage
+        run: |
+          ./Virtuals-x86_64.AppImage --appimage-extract > /dev/null
+          export SPLASH_VIRTUALS_QEMU="$PWD/squashfs-root/usr/lib/virtuals-qemu"
+          "$SPLASH_VIRTUALS_QEMU/bin/qemu-system-x86_64" --version
+          cargo test --offline --lib --bins
+          export XDG_RUNTIME_DIR="$(mktemp -d)" GSK_RENDERER=cairo ADW_DISABLE_PORTAL=1 GTK_A11Y=none
+          chmod 700 "$XDG_RUNTIME_DIR"
+          xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- cargo test --offline --test gui
 
       - name: Publish the pre-release
         uses: softprops/action-gh-release@v2
@@ -64,4 +107,7 @@ jobs:
           name: "splash_virtuals ${{ steps.version.outputs.version }}"
           prerelease: true
           fail_on_unmatched_files: true
-          files: ${{ steps.package.outputs.tarball }}
+          files: |
+            ${{ steps.package.outputs.tarball }}
+            Virtuals-x86_64.AppImage
+            Virtuals-x86_64.AppImage.zsync

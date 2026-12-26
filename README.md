@@ -59,6 +59,16 @@ servers whether everything is still there.
 Microsoft gives Windows only on its website: Virtuals opens it, and goes on as
 soon as the image is in Downloads.
 
+## On other Linux systems
+
+`Virtuals-x86_64.AppImage`, on the
+[releases page](https://github.com/MVDW-SplashOS/Virtuals/releases), is made on every push. Make it
+executable and start it: QEMU, swtpm and the firmware are in it. They are copied
+once to `~/.local/share/splash-virtuals/runtime` (about 100 MB), because machines
+go on when the app is closed. It needs glibc 2.41 or newer (Debian 13, Ubuntu
+25.04, Fedora 42) and `curl` for downloads. Programs like Gear Lever can update
+it. `packaging/appimage` makes it.
+
 ## What it needs
 
 `qemu-system-x86_64` with `dbus-display`, `slirp`, `tpm` and `spice-protocol`

@@ -60,6 +60,63 @@ impl Kvm {
     }
 }
 
+/// The QEMU an AppImage brings, copied out of it: machines go on after the app
+/// closed, when the AppImage is not mounted any more, and root (the helper)
+/// cannot look into it. Once for every build; older ones go when nothing runs
+/// from them.
+pub fn unpack(from: &Path, runtime: &Path) -> Result<PathBuf, String> {
+    let stamp = text(from.join("stamp"));
+    if stamp.is_empty() || !stamp.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err("the QEMU in the AppImage is damaged".into());
+    }
+    let to = runtime.join(&stamp);
+    if !to.exists() {
+        let part = runtime.join(format!(".{stamp}.part"));
+        let _ = fs::remove_dir_all(&part);
+        fs::create_dir_all(runtime).map_err(|e| e.to_string())?;
+        let ok = std::process::Command::new("cp").args(["-a", "--"]).arg(from).arg(&part).status().is_ok_and(|s| s.success());
+        if !ok {
+            let _ = fs::remove_dir_all(&part);
+            return Err(format!("QEMU could not be copied to {}", runtime.display()));
+        }
+        fs::rename(&part, &to).map_err(|e| e.to_string())?;
+    }
+    let running: Vec<PathBuf> = fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|p| fs::read_link(p.path().join("exe")).ok()).collect();
+    for old in fs::read_dir(runtime).into_iter().flatten().flatten().map(|e| e.path()) {
+        let real = old.canonicalize().unwrap_or_else(|_| old.clone());
+        if old != to && !running.iter().any(|r| r.starts_with(&real)) {
+            let _ = fs::remove_dir_all(old);
+        }
+    }
+    Ok(to)
+}
+
+/// At the start, before anything asks for a program.
+pub fn use_own_qemu() {
+    let Some(from) = std::env::var_os("APPDIR").map(|d| Path::new(&d).join("usr/lib/virtuals-qemu")).filter(|d| d.is_dir()) else { return };
+    match unpack(&from, &glib::user_data_dir().join("splash-virtuals/runtime")) {
+        Ok(d) => std::env::set_var("SPLASH_VIRTUALS_QEMU", d),
+        Err(e) => glib::g_warning!("virtuals", "{e}"),
+    }
+}
+
+/// The part that runs as root.
+pub fn helper() -> PathBuf {
+    std::env::var_os("SPLASH_VIRTUALS_QEMU").map(|p| Path::new(&p).join("libexec/splash-virtuals-helper")).filter(|p| p.exists()).unwrap_or_else(|| "/usr/libexec/splash-virtuals-helper".into())
+}
+
+/// What starts this app again, for a desktop file.
+pub fn own_command() -> String {
+    match std::env::var("APPIMAGE") {
+        Ok(p) if p.starts_with('/') => {
+            // quoted, then escaped once more, as the format wants it
+            let q: String = p.chars().map(|c| match c { '"' | '`' | '$' | '\\' => format!("\\{c}"), '%' => "%%".into(), c => c.to_string() }).collect();
+            format!("\"{}\"", q.replace('\\', "\\\\"))
+        }
+        _ => "splash-virtuals".into(),
+    }
+}
+
 /// A program: in our own folder of QEMU when there is one, or on the PATH.
 pub fn program(name: &str) -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("SPLASH_VIRTUALS_QEMU").map(|p| Path::new(&p).join("bin").join(name)).filter(|p| p.exists()) {
@@ -139,6 +196,28 @@ mod tests {
         assert!(cpus() > 0 && memory() > 256 && free_memory() <= memory());
         assert!(usage(std::process::id()).unwrap().1 > 100);
         assert!(free_space(Path::new("/tmp/not/there")) < u64::MAX);
+    }
+
+    #[test]
+    fn unpacking() {
+        let d = std::env::temp_dir().join(format!("virtuals-unpack-{}", std::process::id()));
+        let (from, to) = (d.join("from"), d.join("runtime"));
+        fs::create_dir_all(from.join("bin")).unwrap();
+        fs::write(from.join("bin/x"), "1").unwrap();
+        assert!(unpack(&from, &to).is_err());
+        fs::write(from.join("stamp"), "aa1\n").unwrap();
+        assert_eq!(fs::read_to_string(unpack(&from, &to).unwrap().join("bin/x")).unwrap(), "1");
+        // a program that runs from the old one keeps it
+        fs::copy("/usr/bin/sleep", to.join("aa1/bin/sleep")).unwrap();
+        let mut p = std::process::Command::new(to.join("aa1/bin/sleep")).arg("60").spawn().unwrap();
+        fs::write(from.join("stamp"), "bb2").unwrap();
+        unpack(&from, &to).unwrap();
+        assert_eq!(fs::read_dir(&to).unwrap().count(), 2);
+        p.kill().unwrap();
+        p.wait().unwrap();
+        unpack(&from, &to).unwrap();
+        assert_eq!(fs::read_dir(&to).unwrap().count(), 1);
+        fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

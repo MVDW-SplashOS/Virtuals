@@ -3,3 +3,6 @@ vendor/
 .cargo/
 .cargo-home/
 *.profraw
+qemu-dist/
+squashfs-root/
+*.AppImage*

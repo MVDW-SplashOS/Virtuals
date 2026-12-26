@@ -678,7 +678,7 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> Res<()> {
 
 /// The part that needs root; polkit asks the user.
 async fn helper(args: &[&str]) -> Res<String> {
-    let mut a: Vec<String> = vec!["/usr/libexec/splash-virtuals-helper".into()];
+    let mut a: Vec<String> = vec![host::helper().to_string_lossy().into()];
     a.extend(args.iter().map(|s| s.to_string()));
     let o = gtk::gio::spawn_blocking(move || Command::new("pkexec").args(a).output()).await;
     match o {

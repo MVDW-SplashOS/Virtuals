@@ -38,6 +38,7 @@ thread_local! {
 
 pub fn startup(app: &adw::Application) {
     glib::set_application_name("Virtuals");
+    crate::host::use_own_qemu();
     gtk::Window::set_default_icon_name(APP_ID);
     ui::style(include_str!("style.css"));
     ui::about!(app, APP_ID, "Virtuals");
@@ -334,7 +335,7 @@ impl App {
         let f = glib::user_config_dir().join("autostart").join(format!("{APP_ID}.desktop"));
         if self.vms.borrow().iter().any(|v| v.machine.borrow().autostart) {
             let _ = std::fs::create_dir_all(f.parent().unwrap());
-            let _ = std::fs::write(f, "[Desktop Entry]\nType=Application\nName=Virtuals\nComment=Starts the virtual machines that are set to\nExec=splash-virtuals --autostart\nIcon=com.splashos.Virtuals\n");
+            let _ = std::fs::write(f, format!("[Desktop Entry]\nType=Application\nName=Virtuals\nComment=Starts the virtual machines that are set to\nExec={} --autostart\nIcon=com.splashos.Virtuals\n", crate::host::own_command()));
         } else {
             let _ = std::fs::remove_file(f);
         }
