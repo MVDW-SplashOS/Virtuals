@@ -1,10 +1,11 @@
 //! The screen of a machine that shows it through SPICE, as those of GNOME Boxes
 //! and virt-manager do. Pictures are asked for as they are (it is mostly the
 //! same computer), and with 3D the picture on the graphics card is handed over.
-//! Not in it: sound, USB, files, and encryption (TLS).
+//! Not in it: the microphone, USB, files, and encryption (TLS).
 
 use crate::display::{Elsewhere, Screen, Shared};
 use crate::remote::Door;
+use crate::sound::Sound;
 use crate::vnc::{read_from, write_to, Wrong};
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
@@ -17,6 +18,7 @@ const MAIN: u8 = 1;
 const DISPLAY: u8 = 2;
 const INPUTS: u8 = 3;
 const CURSOR: u8 = 4;
+const PLAYBACK: u8 = 5;
 
 /// Numbers in a message, little-endian. Behind the end there are zeros: a
 /// message that is too short shows nothing instead of ending the app.
@@ -225,6 +227,7 @@ pub struct Spice {
     session: u32,
     inputs: RefCell<Option<Rc<Channel>>>,
     display: RefCell<Option<Rc<Channel>>>,
+    playback: RefCell<Option<Rc<Channel>>>,
     /// the pointer says where it is, not how far it went
     absolute: Cell<bool>,
     buttons: Cell<u16>,
@@ -251,7 +254,7 @@ impl Spice {
         b.u32();
         let (can, now, agent, tokens) = (b.u32(), b.u32(), b.u32(), b.u32());
         let s = Rc::new(Spice {
-            door, password: password.map(String::from), main, session, inputs: RefCell::default(), display: RefCell::default(), absolute: Cell::new(now & 2 != 0), buttons: Cell::new(0), place: Cell::new((0, 0)),
+            door, password: password.map(String::from), main, session, inputs: RefCell::default(), display: RefCell::default(), playback: RefCell::default(), absolute: Cell::new(now & 2 != 0), buttons: Cell::new(0), place: Cell::new((0, 0)),
             agent: Cell::new(false), tokens: Cell::new(tokens), parts: RefCell::default(), size: Cell::new((0, 0)), text: RefCell::default(), closed: Cell::new(false), on_end: RefCell::default(),
         });
         s.main.send(104, &[]);
@@ -281,7 +284,7 @@ impl Spice {
     }
 
     fn shut(&self) {
-        for c in [Some(self.main.clone()), self.inputs.take(), self.display.take()].into_iter().flatten() {
+        for c in [Some(self.main.clone()), self.inputs.take(), self.display.take(), self.playback.take()].into_iter().flatten() {
             let _ = c.stream.socket().shutdown(true, true);
         }
     }
@@ -538,6 +541,53 @@ impl Spice {
         }
     }
 
+    /// What the machine plays. Without the packed formats it comes as it is.
+    async fn run_playback(self: &Rc<Self>) -> Result<(), String> {
+        let c = self.channel(PLAYBACK, 1 << 1).await?;
+        if self.closed.get() {
+            return Ok(());
+        }
+        self.playback.replace(Some(c.clone()));
+        let mut sound: Option<Sound> = None;
+        let (mut volume, mut muted, mut plain) = (vec![], false, true);
+        loop {
+            let (kind, b) = c.next().await?;
+            let mut r = Bytes(&b, 0);
+            match kind {
+                101 if plain => if let Some(s) = &mut sound {
+                    s.play(b.get(4..).unwrap_or(&[]));
+                },
+                102 => {
+                    r.u32();
+                    plain = r.u16() == 1;
+                }
+                103 => {
+                    let (channels, format, rate) = (r.u32(), r.u16(), r.u32());
+                    sound = if format == 1 { Sound::start(rate, channels, "Virtuals").map_err(|e| glib::g_warning!("virtuals", "no sound: {e}")).ok() } else { None };
+                    if let Some(s) = &mut sound {
+                        s.set_volume(volume.clone());
+                        s.mute(muted);
+                    }
+                }
+                104 => sound = None,
+                105 => {
+                    let n = r.u8().min(8);
+                    volume = (0..n).map(|_| r.u16()).collect();
+                    if let Some(s) = &mut sound {
+                        s.set_volume(volume.clone());
+                    }
+                }
+                106 => {
+                    muted = r.u8() != 0;
+                    if let Some(s) = &mut sound {
+                        s.mute(muted);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn input(&self, kind: u16, body: &[u8]) {
         if let Some(c) = &*self.inputs.borrow() {
             c.send(kind, body);
@@ -602,16 +652,17 @@ fn scancode(q: u32, down: bool) -> u32 {
 impl Elsewhere for Rc<Spice> {
     fn run(&self, screen: &Screen) {
         let weak = screen.downgrade();
-        for part in [MAIN, DISPLAY, INPUTS, CURSOR] {
+        for part in [MAIN, DISPLAY, INPUTS, CURSOR, PLAYBACK] {
             let (s, w) = (self.clone(), weak.clone());
             glib::spawn_future_local(async move {
                 let r = match part {
                     MAIN => s.run_main(&w).await,
                     DISPLAY => s.run_display(&w).await,
                     INPUTS => s.run_inputs().await,
+                    PLAYBACK => s.run_playback().await,
                     _ => s.run_cursor(&w).await,
                 };
-                // (without a pointer or keys it can still be looked at)
+                // (without a pointer, keys or sound it can still be looked at)
                 if let (Err(e), true) = (r, matches!(part, MAIN | DISPLAY)) {
                     s.end(&e);
                 }

@@ -2,12 +2,14 @@
 //! It lends a USB device or a place on a network card to the user who asked,
 //! and nothing else.
 //!
-//! `libvirt` is for the user, not for root: it asks libvirt for the screen of a
-//! machine, or to pause it and so on, away from the app and its libraries.
+//! `libvirt` and `sound` are for the user, not for root: they ask libvirt for the
+//! screen of a machine, or to pause it and so on, and play sound, away from the
+//! app and its libraries.
 //!
 //! usb BUS DEVICE      the user may open this device until it is unplugged
 //! bridge CARD MAC     a card for a machine on CARD; writes its /dev/tapN
 //! libvirt URI UUID screen|toggle|shutdown|reset|destroy
+//! sound RATE CHANNELS NAME   plays what it reads, 16 bits a sample
 
 use std::path::Path;
 use std::process::{exit, Command};
@@ -100,12 +102,63 @@ fn libvirt(uri: &str, uuid: &str, what: &str) {
     }
 }
 
+/// PulseAudio's simplest library; PipeWire answers to it, too.
+fn sound(rate: u32, channels: u8, name: &str) {
+    use std::ffi::{c_char, c_int, c_void, CString};
+    use std::io::Read;
+    if rustix::process::geteuid().is_root() && std::env::var_os("PKEXEC_UID").is_some() {
+        fail("this is not for root");
+    }
+    #[repr(C)]
+    struct Spec(c_int, u32, u8);
+    #[repr(C)]
+    struct Buffer(u32, u32, u32, u32, u32);
+    type New = unsafe extern "C" fn(*const c_char, *const c_char, c_int, *const c_char, *const c_char, *const Spec, *const c_void, *const Buffer, *mut c_int) -> *mut c_void;
+    let name = CString::new(name).unwrap_or_default();
+    let frame = 2 * channels as usize;
+    // 60 ms: enough for a computer that is busy, not to be noticed otherwise
+    let target = rate * frame as u32 * 60 / 1000;
+    // SAFETY: as pulse/simple.h declares them, the same since 2006
+    unsafe {
+        let lib = libloading::Library::new("libpulse-simple.so.0").unwrap_or_else(|_| fail("libpulse-simple.so.0 is not on this computer"));
+        let new = lib.get::<New>(b"pa_simple_new\0").unwrap_or_else(|_| fail("no sound"));
+        let write = lib.get::<unsafe extern "C" fn(*mut c_void, *const c_void, usize, *mut c_int) -> c_int>(b"pa_simple_write\0").unwrap_or_else(|_| fail("no sound"));
+        let drain = lib.get::<unsafe extern "C" fn(*mut c_void, *mut c_int) -> c_int>(b"pa_simple_drain\0").unwrap_or_else(|_| fail("no sound"));
+        // 3: 16 bits, little-endian; 1: playing
+        let (spec, buffer) = (Spec(3, rate, channels), Buffer(target * 2, target, u32::MAX, u32::MAX, u32::MAX));
+        let mut e = 0;
+        let s = new(std::ptr::null(), name.as_ptr(), 1, std::ptr::null(), name.as_ptr(), &spec, std::ptr::null(), &buffer, &mut e);
+        if s.is_null() {
+            fail(&format!("the mixer of this computer does not answer ({e})"));
+        }
+        let mut input = std::io::stdin().lock();
+        let (mut b, mut have) = ([0u8; 4096], 0);
+        while let Ok(n) = input.read(&mut b[have..]) {
+            if n == 0 {
+                break;
+            }
+            have += n;
+            let whole = have / frame * frame;
+            if whole > 0 && write(s, b.as_ptr().cast(), whole, &mut e) < 0 {
+                fail(&format!("the mixer went away ({e})"));
+            }
+            b.copy_within(whole..have, 0);
+            have -= whole;
+        }
+        drain(s, &mut e);
+    }
+}
+
 unsafe extern "C" fn quiet(_: *mut std::ffi::c_void, _: *mut std::ffi::c_void) {}
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     if let ["libvirt", uri, uuid, what] = a.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         return libvirt(uri, uuid, what);
+    }
+    if let ["sound", rate, channels, name] = a.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        let (Ok(r), Ok(c)) = (rate.parse(), channels.parse()) else { fail("no such sound") };
+        return sound(r, c, name);
     }
     let uid: u32 = std::env::var("PKEXEC_UID").ok().and_then(|u| u.parse().ok()).unwrap_or_else(|| fail("this is for pkexec"));
     match a.iter().map(String::as_str).collect::<Vec<_>>()[..] {

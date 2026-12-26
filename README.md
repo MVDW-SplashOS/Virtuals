@@ -75,7 +75,7 @@ the `libvirt.so.0` of the system. SPICE shows one program at a time, so opening 
 machine here closes its picture in Boxes; it goes on running. A QEMU with a window
 of its own is listed but cannot be opened.
 
-Not in the SPICE client: sound, USB, dragging files, TLS, and packed pictures (it
+Sound comes along (SPICE only). Not in the SPICE client: the microphone, USB, dragging files, TLS, and packed pictures (it
 asks for plain ones). Windows with the old QXL driver may not be drawn completely.
 
 For its own machines Virtuals uses no libvirt and no SPICE: QEMU runs as the user, one process for each

@@ -13,6 +13,7 @@ pub mod qemu;
 pub mod qmp;
 pub mod remote;
 pub mod run;
+pub mod sound;
 pub mod spice;
 pub mod store;
 pub mod vnc;

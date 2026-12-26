@@ -107,6 +107,11 @@ fn main() {
         println!("spice ok");
         return;
     }
+    if part == "sound" {
+        sound(&w, &dir);
+        println!("sound ok");
+        return;
+    }
     if part == "speed" {
         speed(&a, &w);
         return;
@@ -533,4 +538,38 @@ fn spice(w: &Rc<Window>, dir: &std::path::Path) {
     }
     assert!(until(10_000, || !names().iter().any(|n| ["Boxed", "Locked", "Window"].contains(&n.0.as_str()))));
     let _ = std::fs::remove_file("/tmp/fake-paused");
+}
+
+/// A machine that only plays a tone of 440 Hz: does it arrive? SOUND_FILE is
+/// where a stand-in for the helper writes what it would play.
+fn sound(w: &Rc<Window>, dir: &std::path::Path) {
+    use splash_virtuals::remote::Place;
+    // the clock chip to 1193182 / 440, the speaker on, and stop
+    let mut disk = vec![0xb0, 0xb6, 0xe6, 0x43, 0xb0, 0x97, 0xe6, 0x42, 0xb0, 0x0a, 0xe6, 0x42, 0xe4, 0x61, 0x0c, 0x03, 0xe6, 0x61, 0xf4, 0xeb, 0xfd];
+    disk.resize(510, 0);
+    disk.extend([0x55, 0xaa]);
+    let (img, sock) = (dir.join("tone.img"), dir.join("s"));
+    std::fs::write(&img, disk).unwrap();
+    let mut q = std::process::Command::new(host::program("qemu-system-x86_64").unwrap()).args(["-M", "pc,pcspk-audiodev=a", "-accel", "tcg", "-m", "64", "-nodefaults", "-device", "VGA", "-audiodev", "spice,id=a"])
+        .arg("-spice").arg(format!("unix=on,addr={},disable-ticketing=on", sock.display())).arg("-drive").arg(format!("file={},format=raw", img.display())).spawn().unwrap();
+    assert!(until(10_000, || sock.exists()));
+    gui::remote::open(w, Place { name: "Tone".into(), address: format!("spice://{}", sock.display()), ..Place::default() }, true);
+    spin(8000);
+    let file = PathBuf::from(std::env::var_os("SOUND_FILE").expect("SOUND_FILE"));
+    let d = std::fs::read(&file).unwrap_or_default();
+    let left: Vec<i16> = d.chunks_exact(4).map(|s| i16::from_le_bytes([s[0], s[1]])).collect();
+    let from = left.iter().position(|s| s.unsigned_abs() > 1000).expect("silence");
+    let tone = &left[from..];
+    let seconds = tone.len() as f64 / 48000.;
+    let hz = tone.windows(2).filter(|p| p[0] <= 0 && p[1] > 0).count() as f64 / seconds;
+    println!("{seconds:.1} s of sound, {hz:.0} Hz");
+    assert!(seconds > 3. && (430. ..450.).contains(&hz));
+    // leaving ends it
+    w.nav.pop();
+    spin(1000);
+    let n = std::fs::metadata(&file).unwrap().len();
+    spin(1500);
+    assert_eq!(std::fs::metadata(&file).unwrap().len(), n);
+    q.kill().unwrap();
+    q.wait().unwrap();
 }
