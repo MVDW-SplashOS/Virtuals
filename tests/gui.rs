@@ -107,6 +107,11 @@ fn main() {
         println!("spice ok");
         return;
     }
+    if part == "back" {
+        back(&w, &dir);
+        println!("back ok");
+        return;
+    }
     if part == "sound" {
         sound(&w, &dir);
         println!("sound ok");
@@ -570,6 +575,56 @@ fn sound(w: &Rc<Window>, dir: &std::path::Path) {
     let n = std::fs::metadata(&file).unwrap().len();
     spin(1500);
     assert_eq!(std::fs::metadata(&file).unwrap().len(), n);
+    q.kill().unwrap();
+    q.wait().unwrap();
+}
+
+/// A real mouse (XTest) on the screen of a SPICE machine: the back button goes
+/// to the machine and not to the start page, and nothing stays held when the
+/// page is left. QEMU tells which buttons arrived.
+fn back(w: &Rc<Window>, dir: &std::path::Path) {
+    use splash_virtuals::remote::Place;
+    type Display = *mut std::ffi::c_void;
+    let (x11, xtst) = unsafe { (libloading::Library::new("libX11.so.6").unwrap(), libloading::Library::new("libXtst.so.6").unwrap()) };
+    let open: libloading::Symbol<unsafe extern "C" fn(*const u8) -> Display> = unsafe { x11.get(b"XOpenDisplay").unwrap() };
+    let sync: libloading::Symbol<unsafe extern "C" fn(Display, i32) -> i32> = unsafe { x11.get(b"XSync").unwrap() };
+    let motion: libloading::Symbol<unsafe extern "C" fn(Display, i32, i32, i32, u64) -> i32> = unsafe { xtst.get(b"XTestFakeMotionEvent").unwrap() };
+    let button: libloading::Symbol<unsafe extern "C" fn(Display, u32, i32, u64) -> i32> = unsafe { xtst.get(b"XTestFakeButtonEvent").unwrap() };
+    let d = unsafe { open(std::ptr::null()) };
+    let push = |b: u32, down: bool| {
+        unsafe { button(d, b, down as i32, 0); sync(d, 0); }
+        spin(300);
+    };
+    let (sock, log) = (dir.join("spice"), dir.join("trace"));
+    let mut q = std::process::Command::new(host::program("qemu-system-x86_64").unwrap()).args(["-name", "Mouse", "-M", "q35", "-accel", "tcg", "-m", "256", "-nodefaults", "-device", "virtio-vga", "-device", "qemu-xhci", "-device", "usb-tablet", "-trace", "input_event_btn", "-D"]).arg(&log).args(["-spice", &format!("unix=on,addr={},disable-ticketing=on", sock.display())]).spawn().unwrap();
+    assert!(until(10_000, || sock.exists()));
+    let seen = || std::fs::read_to_string(&log).unwrap_or_default().lines().filter_map(|l| l.split_once("input_event_btn ").map(|l| l.1.to_string())).collect::<Vec<_>>();
+    let enter = || {
+        gui::remote::open(w, Place { name: "Mouse".into(), address: format!("spice://{}", sock.display()), ..Place::default() }, false);
+        assert!(until(15_000, || w.remote.borrow().as_ref().is_some_and(|r| r.screen.size().is_some())), "no picture: {}", texts(&w.window));
+        spin(1500);
+        let s = w.remote.borrow().as_ref().unwrap().screen.clone();
+        let p = s.compute_point(&w.window, &gtk::graphene::Point::new(s.width() as f32 / 2., s.height() as f32 / 2.)).unwrap();
+        unsafe { motion(d, -1, p.x() as i32, p.y() as i32, 0); sync(d, 0); }
+        spin(300);
+    };
+    enter();
+    for b in [8, 9] {
+        push(b, true);
+        assert!(w.remote.borrow().is_some(), "button {b} left the page; in the machine: {:?}", seen());
+        push(b, false);
+    }
+    println!("back and forward: {:?}", seen());
+    assert_eq!(seen().len(), 4, "{:?}", seen());
+    // the page goes away with a button held
+    push(1, true);
+    assert_eq!(seen().len(), 5, "{:?}", seen());
+    w.nav.pop();
+    let ok = until(3000, || seen().len() == 6);
+    println!("left while held: {:?}", seen());
+    push(1, false);
+    assert!(ok, "the button stays held in the machine: {:?}", seen());
+    // where there is no machine the back button still goes back
     q.kill().unwrap();
     q.wait().unwrap();
 }

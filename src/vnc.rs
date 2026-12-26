@@ -38,7 +38,7 @@ pub struct Vnc {
     pub name: String,
     size: Cell<(u16, u16)>,
     out: RefCell<Vec<u8>>,
-    writing: Cell<bool>,
+    writing: Rc<Cell<bool>>,
     buttons: Cell<u8>,
     place: Cell<(u16, u16)>,
     by_place: Cell<bool>,
@@ -129,7 +129,7 @@ impl Vnc {
         let init = read(24).await?;
         let name = read(be32(&init, 20).min(4096) as usize).await?;
         let v = Rc::new(Vnc {
-            name: String::from_utf8_lossy(&name).into_owned(), size: Cell::new((be16(&init, 0), be16(&init, 2))), ahead: RefCell::new(ahead.take()), out: RefCell::default(), writing: Cell::new(false),
+            name: String::from_utf8_lossy(&name).into_owned(), size: Cell::new((be16(&init, 0), be16(&init, 2))), ahead: RefCell::new(ahead.take()), out: RefCell::default(), writing: Rc::default(),
             buttons: Cell::new(0), place: Cell::new((0, 0)), by_place: Cell::new(false), screen: Cell::new(None), closed: Cell::new(false), on_end: RefCell::default(), stream: stream.clone(),
         });
         // 4 bytes a pixel, blue first, as GTK takes it
@@ -314,7 +314,17 @@ impl Elsewhere for Rc<Vnc> {
 
     fn close(&self) {
         if !self.closed.replace(true) {
-            self.stream.close_async(glib::Priority::DEFAULT, gio::Cancellable::NONE, |_| ());
+            // the last releases still have to be sent
+            let (stream, writing) = (self.stream.clone(), self.writing.clone());
+            glib::spawn_future_local(async move {
+                for _ in 0..100 {
+                    if !writing.get() {
+                        break;
+                    }
+                    glib::timeout_future(std::time::Duration::from_millis(5)).await;
+                }
+                stream.close_async(glib::Priority::DEFAULT, gio::Cancellable::NONE, |_| ());
+            });
         }
     }
 

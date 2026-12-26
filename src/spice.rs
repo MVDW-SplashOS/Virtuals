@@ -155,6 +155,16 @@ impl Channel {
         });
     }
 
+    /// Until everything was sent, but not for long.
+    async fn sent(&self) {
+        for _ in 0..100 {
+            if !self.writing.get() {
+                break;
+            }
+            glib::timeout_future(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
     /// The next message that is not only about the connection itself.
     async fn next(self: &Rc<Self>) -> Result<(u16, Vec<u8>), String> {
         let io = self.stream.clone().upcast::<gio::IOStream>();
@@ -280,6 +290,12 @@ impl Spice {
             if let Some(f) = &*self.on_end.borrow() {
                 f(why);
             }
+        }
+    }
+
+    fn shut_pictures(&self) {
+        for c in [self.display.take(), self.playback.take()].into_iter().flatten() {
+            let _ = c.stream.socket().shutdown(true, true);
         }
     }
 
@@ -676,7 +692,18 @@ impl Elsewhere for Rc<Spice> {
 
     fn close(&self) {
         self.closed.set(true);
-        self.shut();
+        // the last releases still have to arrive, and the machine reads no
+        // more of them once the main channel is gone
+        let (inputs, main) = (self.inputs.take(), self.main.clone());
+        self.shut_pictures();
+        glib::spawn_future_local(async move {
+            if let Some(i) = inputs {
+                i.sent().await;
+                glib::timeout_future(std::time::Duration::from_millis(100)).await;
+                let _ = i.stream.socket().shutdown(true, true);
+            }
+            let _ = main.stream.socket().shutdown(true, true);
+        });
     }
 
     fn key(&self, q: u32, _: gdk::Key, down: bool) {

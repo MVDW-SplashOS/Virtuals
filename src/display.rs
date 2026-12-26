@@ -215,6 +215,8 @@ pub struct Inner {
     other: RefCell<Option<Rc<dyn Elsewhere>>>,
     picture: RefCell<Option<gio::DBusConnection>>,
     down: RefCell<Vec<u32>>,
+    /// mouse buttons that are held in the machine
+    held: RefCell<Vec<u32>>,
     absolute: Cell<bool>,
     pointer: Cell<(f64, f64)>,
     fit: Cell<bool>,
@@ -461,9 +463,16 @@ impl Screen {
             s.grab_keys(true);
             s.moved(x, y);
             if let Some(b) = button(c.current_button()) {
+                // back and forward are for the machine: else the page would
+                // go back to the start, in the middle of the press
+                if b > 2 && s.connected() {
+                    c.set_state(gtk::EventSequenceState::Claimed);
+                }
                 s.button(b, true);
             }
         });
+        let me = self.downgrade();
+        c.connect_cancel(move |_, _| if let Some(s) = me.upgrade() { s.let_go() });
         let me = self.downgrade();
         c.connect_unpaired_release(move |_, _, _, b, _| if let (Some(s), Some(b)) = (me.upgrade(), button(b)) { s.button(b, false) });
         let me = self.downgrade();
@@ -524,7 +533,23 @@ impl Screen {
         }
     }
 
+    /// Nothing stays held in the machine: it would wait for a release that never comes.
+    fn let_go(&self) {
+        for b in self.imp().held.take() {
+            self.button(b, false);
+        }
+        for q in self.imp().down.take() {
+            self.key(q, gdk::Key::VoidSymbol, false);
+        }
+    }
+
     fn button(&self, b: u32, down: bool) {
+        let mut h = self.imp().held.borrow_mut();
+        h.retain(|x| *x != b);
+        if down {
+            h.push(b);
+        }
+        drop(h);
         match &*self.imp().other.borrow() {
             Some(v) => v.button(b, down),
             None => self.send("Mouse", if down { "Press" } else { "Release" }, &(b,)),
@@ -697,9 +722,10 @@ impl Screen {
             t.remove();
         }
         self.grab_keys(false);
-        i.down.take();
+        self.let_go();
         for c in [i.console.take(), i.picture.take()].into_iter().flatten() {
-            c.close(gio::Cancellable::NONE, |_| ());
+            let d = c.clone();
+            c.flush(gio::Cancellable::NONE, move |_| d.close(gio::Cancellable::NONE, |_| ()));
         }
         if let Some((c, id)) = i.clipboard.take() {
             c.disconnect(id);
