@@ -1,0 +1,42 @@
+[package]
+name = "splash-virtuals"
+version = "0.1.0"
+edition = "2021"
+description = "SplashOS Virtuals: virtual machines with QEMU and KVM"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/MVDW-SplashOS/Virtuals"
+
+[lib]
+name = "splash_virtuals"
+path = "src/lib.rs"
+
+[[bin]]
+name = "splash-virtuals"
+path = "src/main.rs"
+
+# as root, through pkexec: lends a USB device or a network card
+[[bin]]
+name = "splash-virtuals-helper"
+path = "src/helper.rs"
+
+# GTK must own the main thread: the GUI tests bring their own main()
+[[test]]
+name = "gui"
+path = "tests/gui.rs"
+harness = false
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.9", features = ["v4_14"] }
+adw = { package = "libadwaita", version = "0.7", features = ["v1_5"] }
+glib = { version = "0.20", features = ["v2_68"] }
+futures-channel = "0.3"
+regex-lite = "0.1"
+rustix = { version = "1", features = ["net", "fs", "process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+splash-ui = { git = "https://github.com/MVDW-SplashOS/SplashKit" }
+
+[profile.release]
+lto = true
+strip = true

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Virtuals
+Comment=Run other systems in virtual machines
+Exec=splash-virtuals %F
+Icon=com.splashos.Virtuals
+Terminal=false
+Categories=GTK;System;Emulator;
+Keywords=vm;virtual;machine;qemu;kvm;boxes;virtualbox;windows;linux;iso;
+MimeType=application/x-qemu-disk;application/x-virtualbox-vdi;application/x-virtualbox-vmdk;application/x-virtualbox-vhd;application/x-virtualbox-vhdx;application/x-virtualbox-ova;
+StartupNotify=true

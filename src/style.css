@@ -1,0 +1,17 @@
+/* the start page */
+.machine { padding: 10px; }
+.machine .shot { border-radius: 9px; background: alpha(currentColor, .07); }
+.machine .off { opacity: .45; }
+.machine .name { font-weight: 700; }
+
+/* the letter of a system, in its own colour */
+.tile { border-radius: 24%; color: white; font-weight: 800; }
+.tile.small { font-size: 15px; border-radius: 9px; }
+.tile.large { font-size: 40px; border-radius: 22px; }
+
+screen { background: black; }
+screen:focus-visible { outline: none; }
+
+.dot { min-width: 8px; min-height: 8px; border-radius: 4px; background: @success_color; }
+.dot.paused { background: @warning_color; }
+.command { font-family: monospace; font-size: .9em; }
