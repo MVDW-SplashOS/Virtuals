@@ -102,6 +102,10 @@ pub fn use_own_qemu() {
 
 /// The part that runs as root.
 pub fn helper() -> PathBuf {
+    // for tests
+    if let Some(p) = std::env::var_os("SPLASH_VIRTUALS_HELPER") {
+        return p.into();
+    }
     std::env::var_os("SPLASH_VIRTUALS_QEMU").map(|p| Path::new(&p).join("libexec/splash-virtuals-helper")).filter(|p| p.exists()).unwrap_or_else(|| "/usr/libexec/splash-virtuals-helper".into())
 }
 

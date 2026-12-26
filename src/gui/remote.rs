@@ -16,27 +16,27 @@ use std::rc::{Rc, Weak};
 pub fn ask(w: &Rc<Window>) {
     let p = adw::PreferencesPage::new();
     let d = adw::Dialog::builder().title("Connect to a Running Machine").content_width(540).content_height(560).build();
-    let running = remote::running(&w.app.store.run);
+    let running: Vec<remote::Found> = w.running.borrow().iter().filter(|f| !f.place.address.is_empty()).cloned().collect();
     if !running.is_empty() {
         let g = adw::PreferencesGroup::builder().title("Running on This Computer").build();
         for r in running {
-            let (w, d, r2) = (w.clone(), d.downgrade(), r.clone());
-            g.add(&row(&r.name, &r.address, Some("computer-symbolic"), move || {
+            let (w, d, r2) = (w.clone(), d.downgrade(), r.place.clone());
+            g.add(&row(&r.place.name, &r.by, Some("computer-symbolic"), move || {
                 if let Some(d) = d.upgrade() {
                     d.force_close();
                 }
-                open(&w, r2.clone(), false);
+                open(&w, r2.clone(), true);
             }));
         }
         p.add(&g);
     }
-    let g = adw::PreferencesGroup::builder().title("Address").description("Of its screen (VNC), as localhost:5901, or of the control socket of QEMU, as /run/vm.sock").build();
+    let g = adw::PreferencesGroup::builder().title("Address").description("Of its screen (VNC or SPICE), as localhost:5901, or of the control socket of QEMU, as /run/vm.sock").build();
     let address = adw::EntryRow::builder().title("Address").build();
     let ssh = adw::EntryRow::builder().title("Through SSH, as user@computer (optional)").build();
     g.add(&address);
     g.add(&ssh);
     p.add(&g);
-    p.add(&adw::PreferencesGroup::builder().description("VNC hides nothing on the way: use SSH for other computers. With SSH, the address is as seen from there, and you need a key (ssh-copy-id)").build());
+    p.add(&adw::PreferencesGroup::builder().description("VNC and SPICE hide nothing on the way: use SSH for other computers. With SSH, the address is as seen from there, and you need a key (ssh-copy-id)").build());
     let go = gtk::Button::builder().label("C_onnect").use_underline(true).css_classes(["suggested-action"]).sensitive(false).build();
     let h = adw::HeaderBar::new();
     h.pack_end(&go);
@@ -75,6 +75,8 @@ pub struct Remote {
     full: gtk::Button,
     more: gtk::MenuButton,
     link: RefCell<Option<remote::Remote>>,
+    /// not to be put on the start page: it is there, or found by itself
+    kept: bool,
 }
 
 /// `kept`: it is on the start page already.
@@ -98,7 +100,7 @@ pub fn open(w: &Rc<Window>, place: Place, kept: bool) {
     let view = adw::ToolbarView::builder().content(&stack).build();
     view.add_top_bar(&header);
     let page = adw::NavigationPage::builder().title(&place.name).child(&view).build();
-    let r = Rc::new(Remote { w: Rc::downgrade(w), place: RefCell::new(place), page, view, title, stack, status, screen, keys, full, more, link: RefCell::default() });
+    let r = Rc::new(Remote { w: Rc::downgrade(w), place: RefCell::new(place), page, view, title, stack, status, screen, keys, full, more, link: RefCell::default(), kept });
 
     let acts = gio::SimpleActionGroup::new();
     for name in ["pause", "shutdown", "restart", "off", "again"] {
@@ -126,7 +128,8 @@ impl Remote {
         let p = self.place.borrow();
         let size = self.screen.size().map_or(String::new(), |(w, h)| format!(" · {w} × {h}"));
         self.title.set_title(&p.name);
-        self.title.set_subtitle(&format!("{}{size}", if p.ssh.is_empty() { &p.address } else { &p.ssh }));
+        let at = if p.address.starts_with("libvirt:") { "On this computer" } else if p.ssh.is_empty() { &p.address } else { &p.ssh };
+        self.title.set_subtitle(&format!("{at}{size}"));
     }
 
     fn fail(&self, why: &str) {
@@ -167,9 +170,9 @@ impl Remote {
             return;
         }
         let me = Rc::downgrade(self);
-        if let Some(v) = &link.vnc {
-            v.on_end(move |e| if let Some(r) = me.upgrade() { r.fail(e) });
-            self.screen.connect_vnc(v.clone());
+        if let Some(v) = &link.screen {
+            v.on_end(Box::new(move |e| if let Some(r) = me.upgrade() { r.fail(e) }));
+            self.screen.connect_other(v.clone());
         } else if let Some(q) = &link.qmp {
             if let Err(e) = self.screen.connect_to(q, true).await {
                 return self.fail(&e);
@@ -206,7 +209,8 @@ impl Remote {
             self.place.replace(p);
         }
         let m = gio::Menu::new();
-        if link.qmp.is_some() {
+        let control = link.qmp.is_some() || link.libvirt.is_some();
+        if control {
             for part in [&[("_Pause or Go On", "remote.pause")][..], &[("Shut _Down", "remote.shutdown"), ("_Restart", "remote.restart"), ("_Force Off", "remote.off")]] {
                 let s = gio::Menu::new();
                 part.iter().for_each(|(l, a)| s.append(Some(l), Some(a)));
@@ -214,7 +218,7 @@ impl Remote {
             }
         }
         self.more.set_menu_model(Some(&m));
-        self.more.set_visible(link.qmp.is_some());
+        self.more.set_visible(control);
         self.keys.set_visible(true);
         self.full.set_visible(true);
         self.link.replace(Some(link));
@@ -238,7 +242,21 @@ impl Remote {
     async fn act(self: &Rc<Self>, what: &str) {
         let Some(w) = self.here() else { return };
         if what == "again" {
-            return self.connect(!self.place.borrow().id.is_empty()).await;
+            return self.connect(self.kept).await;
+        }
+        let l = self.link.borrow().as_ref().and_then(|l| l.libvirt.clone());
+        if let Some(l) = l {
+            let r = match what {
+                "pause" => l.act("toggle").await,
+                "shutdown" => l.act("shutdown").await,
+                "restart" if w.ask("Restart the Machine?", "The system in it is not asked: what is not saved is lost.", "Restart", true).await => l.act("reset").await,
+                "off" if w.ask("Force the Machine Off?", "This is like pulling the plug: what is not saved is lost.", "Force Off", true).await => l.act("destroy").await,
+                _ => Ok(()),
+            };
+            if let Err(e) = r {
+                w.toast(&e);
+            }
+            return;
         }
         let q = self.link.borrow().as_ref().and_then(|l| l.qmp.clone());
         let Some(q) = q else { return };
@@ -277,15 +295,16 @@ impl Remote {
     }
 }
 
+/// One that was found running here. It is on the start page as long as it runs.
+pub fn found(f: &remote::Found) -> gtk::FlowBoxChild {
+    let dot = gtk::Box::builder().css_classes(["dot"]).valign(gtk::Align::Center).build();
+    let c = tile("computer-symbolic", &f.place.name, &format!("Running · {}", f.by), Some(&dot), None);
+    c.set_widget_name(&format!("pid-{}", f.pid));
+    c
+}
+
 /// On the start page, next to our own.
 pub fn card(w: &Rc<Window>, p: &Place) -> gtk::FlowBoxChild {
-    let shot = gtk::Box::builder().css_classes(["shot"]).height_request(150).width_request(240).build();
-    shot.append(&gtk::Image::builder().icon_name("network-server-symbolic").pixel_size(64).hexpand(true).vexpand(true).css_classes(["dim-label"]).build());
-    let name = gtk::Label::builder().label(&p.name).ellipsize(gtk::pango::EllipsizeMode::End).halign(gtk::Align::Start).css_classes(["name"]).build();
-    let place = gtk::Label::builder().label(if p.ssh.is_empty() { &p.address } else { &p.ssh }).ellipsize(gtk::pango::EllipsizeMode::Middle).halign(gtk::Align::Start).css_classes(["dim-label", "caption"]).build();
-    let texts = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(2).hexpand(true).build();
-    texts.append(&name);
-    texts.append(&place);
     let bin = gtk::Button::builder().icon_name("user-trash-symbolic").tooltip_text("Remove from This List").valign(gtk::Align::Center).css_classes(["flat", "circular"]).build();
     let (w, id) = (Rc::downgrade(w), p.id.clone());
     bin.connect_clicked(move |_| {
@@ -300,13 +319,32 @@ pub fn card(w: &Rc<Window>, p: &Place) -> gtk::FlowBoxChild {
             glib::idle_add_local_once(move || w.fill());
         }
     });
+    let c = tile("network-server-symbolic", &p.name, if p.ssh.is_empty() { &p.address } else { &p.ssh }, None, Some(&bin));
+    c.set_widget_name(&p.id);
+    c
+}
+
+fn tile(icon: &str, name: &str, words: &str, dot: Option<&gtk::Box>, end: Option<&gtk::Button>) -> gtk::FlowBoxChild {
+    let shot = gtk::Box::builder().css_classes(["shot"]).height_request(150).width_request(240).build();
+    shot.append(&gtk::Image::builder().icon_name(icon).pixel_size(64).hexpand(true).vexpand(true).css_classes(["dim-label"]).build());
+    let title = gtk::Label::builder().label(name).ellipsize(gtk::pango::EllipsizeMode::End).halign(gtk::Align::Start).css_classes(["name"]).build();
+    let line = gtk::Box::builder().spacing(6).build();
+    if let Some(d) = dot {
+        line.append(d);
+    }
+    line.append(&gtk::Label::builder().label(words).ellipsize(gtk::pango::EllipsizeMode::Middle).css_classes(["dim-label", "caption"]).build());
+    let texts = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(2).hexpand(true).build();
+    texts.append(&title);
+    texts.append(&line);
     let foot = gtk::Box::builder().spacing(6).build();
     foot.append(&texts);
-    foot.append(&bin);
+    if let Some(e) = end {
+        foot.append(e);
+    }
     let all = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(8).build();
     all.append(&shot);
     all.append(&foot);
-    let c = gtk::FlowBoxChild::builder().child(&all).css_classes(["card", "activatable", "machine"]).name(&p.id).build();
-    c.update_property(&[gtk::accessible::Property::Label(&format!("{}, elsewhere", p.name))]);
+    let c = gtk::FlowBoxChild::builder().child(&all).css_classes(["card", "activatable", "machine"]).build();
+    c.update_property(&[gtk::accessible::Property::Label(&format!("{name}, {words}"))]);
     c
 }

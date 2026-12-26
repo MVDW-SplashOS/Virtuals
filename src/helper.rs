@@ -2,8 +2,12 @@
 //! It lends a USB device or a place on a network card to the user who asked,
 //! and nothing else.
 //!
+//! `libvirt` is for the user, not for root: it asks libvirt for the screen of a
+//! machine, or to pause it and so on, away from the app and its libraries.
+//!
 //! usb BUS DEVICE      the user may open this device until it is unplugged
 //! bridge CARD MAC     a card for a machine on CARD; writes its /dev/tapN
+//! libvirt URI UUID screen|toggle|shutdown|reset|destroy
 
 use std::path::Path;
 use std::process::{exit, Command};
@@ -32,8 +36,77 @@ fn mac(m: &str) -> bool {
     m.len() == 17 && m.split(':').count() == 6 && m.split(':').all(|p| p.len() == 2 && p.bytes().all(|c| c.is_ascii_hexdigit())) && u8::from_str_radix(&m[..2], 16).is_ok_and(|b| b & 1 == 0)
 }
 
+/// libvirt.so is only there when something uses libvirt, so it is opened by name.
+fn libvirt(uri: &str, uuid: &str, what: &str) {
+    use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
+    // never with more rights than the user has
+    if rustix::process::geteuid().is_root() && std::env::var_os("PKEXEC_UID").is_some() {
+        fail("this is not for root");
+    }
+    let text = |s: &str| CString::new(s).unwrap_or_else(|_| fail("no such machine"));
+    // SAFETY: the functions as libvirt/libvirt-host.h and libvirt-domain.h
+    // declare them, the same since 1.2; all pointers live until the end
+    unsafe {
+        let lib = libloading::Library::new("libvirt.so.0").unwrap_or_else(|_| fail("This machine belongs to libvirt, whose library (libvirt.so.0) is not on this computer"));
+        macro_rules! f {
+            ($name:literal, $t:ty) => { *lib.get::<$t>($name).unwrap_or_else(|_| fail("this libvirt is too old")) };
+        }
+        let why = f!(b"virGetLastErrorMessage\0", unsafe extern "C" fn() -> *const c_char);
+        let wrong = || -> ! { fail(&CStr::from_ptr(why()).to_string_lossy()) };
+        // (it writes its errors itself, too)
+        f!(b"virSetErrorFunc\0", unsafe extern "C" fn(*mut c_void, Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>))(std::ptr::null_mut(), Some(quiet));
+        let uri = text(uri);
+        let c = f!(b"virConnectOpen\0", unsafe extern "C" fn(*const c_char) -> *mut c_void)(uri.as_ptr());
+        if c.is_null() {
+            wrong();
+        }
+        let uuid = text(uuid);
+        let d = f!(b"virDomainLookupByUUIDString\0", unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void)(c, uuid.as_ptr());
+        if d.is_null() {
+            wrong();
+        }
+        type Do = unsafe extern "C" fn(*mut c_void) -> c_int;
+        let done = match what {
+            "screen" => {
+                // 1: libvirt already knows who we are
+                let fd = f!(b"virDomainOpenGraphicsFD\0", unsafe extern "C" fn(*mut c_void, c_uint, c_uint) -> c_int)(d, 0, 1);
+                if fd >= 0 {
+                    use std::os::fd::{BorrowedFd, FromRawFd, OwnedFd};
+                    let fd = [OwnedFd::from_raw_fd(fd)];
+                    let fds = [BorrowedFd::borrow_raw(std::os::fd::AsRawFd::as_raw_fd(&fd[0]))];
+                    let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+                    let mut extra = rustix::net::SendAncillaryBuffer::new(&mut space);
+                    extra.push(rustix::net::SendAncillaryMessage::ScmRights(&fds));
+                    if rustix::net::sendmsg(BorrowedFd::borrow_raw(0), &[std::io::IoSlice::new(b"@")], &mut extra, rustix::net::SendFlags::empty()).is_err() {
+                        fail("nobody takes the connection");
+                    }
+                }
+                fd
+            }
+            "toggle" => {
+                let (mut state, mut reason) = (0, 0);
+                f!(b"virDomainGetState\0", unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int, c_uint) -> c_int)(d, &mut state, &mut reason, 0);
+                // 3 is paused
+                if state == 3 { f!(b"virDomainResume\0", Do)(d) } else { f!(b"virDomainSuspend\0", Do)(d) }
+            }
+            "shutdown" => f!(b"virDomainShutdown\0", Do)(d),
+            "reset" => f!(b"virDomainReset\0", unsafe extern "C" fn(*mut c_void, c_uint) -> c_int)(d, 0),
+            "destroy" => f!(b"virDomainDestroy\0", Do)(d),
+            _ => fail("screen, toggle, shutdown, reset or destroy"),
+        };
+        if done < 0 {
+            wrong();
+        }
+    }
+}
+
+unsafe extern "C" fn quiet(_: *mut std::ffi::c_void, _: *mut std::ffi::c_void) {}
+
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
+    if let ["libvirt", uri, uuid, what] = a.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        return libvirt(uri, uuid, what);
+    }
     let uid: u32 = std::env::var("PKEXEC_UID").ok().and_then(|u| u.parse().ok()).unwrap_or_else(|| fail("this is for pkexec"));
     match a.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["usb", bus, device] => {

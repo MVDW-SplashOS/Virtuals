@@ -2,7 +2,7 @@
 //! QEMU adds to it (keys by their place, another screen size). VNC does not
 //! hide anything on the way, so other computers are best reached through SSH.
 
-use crate::display::Screen;
+use crate::display::{Elsewhere, Screen};
 use des::cipher::{BlockEncrypt, KeyInit};
 use flate2::{Decompress, FlushDecompress};
 use gtk::prelude::*;
@@ -48,7 +48,7 @@ pub struct Vnc {
     on_end: RefCell<Option<Box<dyn Fn(&str)>>>,
 }
 
-async fn read_from(stream: &gio::IOStream, ahead: &RefCell<Vec<u8>>, n: usize) -> Result<Vec<u8>, String> {
+pub async fn read_from(stream: &gio::IOStream, ahead: &RefCell<Vec<u8>>, n: usize) -> Result<Vec<u8>, String> {
     let mut all = {
         let mut a = ahead.borrow_mut();
         let m = a.len().min(n);
@@ -65,7 +65,7 @@ async fn read_from(stream: &gio::IOStream, ahead: &RefCell<Vec<u8>>, n: usize) -
     Ok(all)
 }
 
-async fn write_to(stream: &gio::IOStream, b: Vec<u8>) -> Result<(), String> {
+pub async fn write_to(stream: &gio::IOStream, b: Vec<u8>) -> Result<(), String> {
     stream.output_stream().write_all_future(b, glib::Priority::DEFAULT).await.map(drop).map_err(|(_, e)| e.to_string())
 }
 
@@ -148,16 +148,6 @@ impl Vnc {
         Ok(v)
     }
 
-    pub fn on_end(&self, f: impl Fn(&str) + 'static) {
-        self.on_end.replace(Some(Box::new(f)));
-    }
-
-    pub fn close(&self) {
-        if !self.closed.replace(true) {
-            self.stream.close_async(glib::Priority::DEFAULT, gio::Cancellable::NONE, |_| ());
-        }
-    }
-
     /// In the order they came, one after the other.
     fn send(self: &Rc<Self>, b: &[u8]) {
         self.out.borrow_mut().extend(b);
@@ -186,29 +176,6 @@ impl Vnc {
         m.extend(w.to_be_bytes());
         m.extend(h.to_be_bytes());
         self.send(&m);
-    }
-
-    /// Shows everything on `screen` until the connection ends.
-    pub fn run(self: &Rc<Self>, screen: &Screen) {
-        let (v, screen) = (self.clone(), screen.downgrade());
-        let (w, h) = v.size.get();
-        if let Some(s) = screen.upgrade() {
-            s.draw(Some((w as usize, h as usize)), |_| None);
-        }
-        v.ask(false);
-        glib::spawn_future_local(async move {
-            let mut unpack = Decompress::new(true);
-            let e = loop {
-                if let Err(e) = v.message(&screen, &mut unpack).await {
-                    break e;
-                }
-            };
-            if !v.closed.replace(true) {
-                if let Some(f) = &*v.on_end.borrow() {
-                    f(&e);
-                }
-            }
-        });
     }
 
     async fn message(self: &Rc<Self>, screen: &glib::WeakRef<Screen>, unpack: &mut Decompress) -> Result<(), String> {
@@ -309,9 +276,49 @@ impl Vnc {
         Ok(())
     }
 
-    // ---- to the machine
+    fn point(self: &Rc<Self>) {
+        let (x, y) = self.place.get();
+        let mut m = vec![5, self.buttons.get()];
+        m.extend(x.to_be_bytes());
+        m.extend(y.to_be_bytes());
+        self.send(&m);
+    }
+}
 
-    pub fn key(self: &Rc<Self>, q: u32, sym: gdk::Key, down: bool) {
+impl Elsewhere for Rc<Vnc> {
+    fn run(&self, screen: &Screen) {
+        let (v, screen) = (self.clone(), screen.downgrade());
+        let (w, h) = v.size.get();
+        if let Some(s) = screen.upgrade() {
+            s.draw(Some((w as usize, h as usize)), |_| None);
+        }
+        v.ask(false);
+        glib::spawn_future_local(async move {
+            let mut unpack = Decompress::new(true);
+            let e = loop {
+                if let Err(e) = v.message(&screen, &mut unpack).await {
+                    break e;
+                }
+            };
+            if !v.closed.replace(true) {
+                if let Some(f) = &*v.on_end.borrow() {
+                    f(&e);
+                }
+            }
+        });
+    }
+
+    fn on_end(&self, f: Box<dyn Fn(&str)>) {
+        self.on_end.replace(Some(f));
+    }
+
+    fn close(&self) {
+        if !self.closed.replace(true) {
+            self.stream.close_async(glib::Priority::DEFAULT, gio::Cancellable::NONE, |_| ());
+        }
+    }
+
+    fn key(&self, q: u32, sym: gdk::Key, down: bool) {
         use glib::translate::IntoGlib;
         let sym = if sym == gdk::Key::VoidSymbol { 0 } else { sym.into_glib() };
         let mut m = if self.by_place.get() { vec![255, 0, 0, down as u8] } else { vec![4, down as u8, 0, 0] };
@@ -324,8 +331,7 @@ impl Vnc {
         self.send(&m);
     }
 
-    /// As those of QEMU: left, middle, right, wheel up and down.
-    pub fn button(self: &Rc<Self>, b: u32, down: bool) {
+    fn button(&self, b: u32, down: bool) {
         let bit = match b {
             0..=4 => 1u8 << b,
             7 | 8 => 1 << (b - 2),
@@ -336,20 +342,12 @@ impl Vnc {
         self.point();
     }
 
-    pub fn pointer(self: &Rc<Self>, x: u32, y: u32) {
+    fn pointer(&self, x: u32, y: u32) {
         self.place.set((x as u16, y as u16));
         self.point();
     }
 
-    fn point(self: &Rc<Self>) {
-        let (x, y) = self.place.get();
-        let mut m = vec![5, self.buttons.get()];
-        m.extend(x.to_be_bytes());
-        m.extend(y.to_be_bytes());
-        self.send(&m);
-    }
-
-    pub fn ask_size(self: &Rc<Self>, w: u32, h: u32) {
+    fn ask_size(&self, w: u32, h: u32) {
         let (Some(id), Ok(w), Ok(h)) = (self.screen.get(), u16::try_from(w), u16::try_from(h)) else { return };
         if self.size.get() == (w, h) {
             return;
@@ -366,7 +364,7 @@ impl Vnc {
         self.send(&m);
     }
 
-    pub fn give_text(self: &Rc<Self>, t: &str) {
+    fn give_text(&self, t: &str) {
         let t: Vec<u8> = t.chars().map(|c| u8::try_from(c as u32).unwrap_or(b'?')).collect();
         let mut m = vec![6, 0, 0, 0];
         m.extend((t.len() as u32).to_be_bytes());

@@ -5,7 +5,6 @@
 
 use crate::keys::{self, qnum};
 use crate::qmp::{self, Qmp};
-use crate::vnc::Vnc;
 use adw::prelude::*;
 use adw::subclass::prelude::*;
 use gtk::{gdk, gio, glib, graphene};
@@ -173,17 +172,31 @@ impl Frame {
     }
 }
 
+/// A machine that is not reached over D-Bus: VNC and SPICE.
+pub trait Elsewhere {
+    /// Shows everything on `screen` until the connection ends.
+    fn run(&self, screen: &Screen);
+    fn on_end(&self, f: Box<dyn Fn(&str)>);
+    fn close(&self);
+    fn key(&self, q: u32, sym: gdk::Key, down: bool);
+    /// As those of QEMU: left, middle, right, wheel up and down.
+    fn button(&self, b: u32, down: bool);
+    fn pointer(&self, x: u32, y: u32);
+    fn ask_size(&self, w: u32, h: u32);
+    fn give_text(&self, t: &str);
+}
+
 /// A picture that stays on the graphics card (3D acceleration).
-struct Shared {
-    planes: Vec<(OwnedFd, u32, u32)>,
-    width: u32,
-    height: u32,
+pub struct Shared {
+    pub planes: Vec<(OwnedFd, u32, u32)>,
+    pub width: u32,
+    pub height: u32,
     /// the part of it that is the screen
-    part: (u32, u32, u32, u32),
-    fourcc: u32,
-    modifier: u64,
+    pub part: (u32, u32, u32, u32),
+    pub fourcc: u32,
+    pub modifier: u64,
     /// false: OpenGL drew it upside down
-    top_first: bool,
+    pub top_first: bool,
 }
 
 #[derive(Default)]
@@ -193,13 +206,13 @@ pub struct Inner {
     texture: RefCell<Option<gdk::Texture>>,
     strips: RefCell<Vec<Option<gdk::Texture>>>,
     /// shared memory in a format GTK does not have
-    other: RefCell<Option<Map>>,
+    odd: RefCell<Option<Map>>,
     /// pictures shown so far
     drawn: Cell<u64>,
     changed: Cell<bool>,
     flipped: Cell<bool>,
     console: RefCell<Option<gio::DBusConnection>>,
-    vnc: RefCell<Option<Rc<Vnc>>>,
+    other: RefCell<Option<Rc<dyn Elsewhere>>>,
     picture: RefCell<Option<gio::DBusConnection>>,
     down: RefCell<Vec<u32>>,
     absolute: Cell<bool>,
@@ -495,7 +508,7 @@ impl Screen {
         let r = self.area();
         let k = w as f64 / r.width() as f64;
         let at = |v: f64, start: f32, max: u32| ((v - start as f64) * k).clamp(0., max as f64 - 1.) as u32;
-        if let Some(v) = &*i.vnc.borrow() {
+        if let Some(v) = &*i.other.borrow() {
             v.pointer(at(x, r.x(), w), at(y, r.y(), h));
         } else if i.absolute.get() {
             self.send("Mouse", "SetAbsPosition", &(at(x, r.x(), w), at(y, r.y(), h)));
@@ -505,14 +518,14 @@ impl Screen {
     }
 
     fn key(&self, q: u32, sym: gdk::Key, down: bool) {
-        match &*self.imp().vnc.borrow() {
+        match &*self.imp().other.borrow() {
             Some(v) => v.key(q, sym, down),
             None => self.send("Keyboard", if down { "Press" } else { "Release" }, &(q,)),
         }
     }
 
     fn button(&self, b: u32, down: bool) {
-        match &*self.imp().vnc.borrow() {
+        match &*self.imp().other.borrow() {
             Some(v) => v.button(b, down),
             None => self.send("Mouse", if down { "Press" } else { "Release" }, &(b,)),
         }
@@ -557,7 +570,7 @@ impl Screen {
             }
             // 96 dots an inch at scale 1, so that the system picks the same scale
             let mm = move |v: u32| (v as f64 * 25.4 / (96. * k as f64)) as u16;
-            if let Some(v) = &*s.imp().vnc.borrow() {
+            if let Some(v) = &*s.imp().other.borrow() {
                 return v.ask_size(size.0, size.1);
             }
             // as many pictures a second as the monitor here shows
@@ -582,15 +595,15 @@ impl Screen {
     // ---- the connection
 
     pub fn connected(&self) -> bool {
-        self.imp().console.borrow().is_some() || self.imp().vnc.borrow().is_some()
+        self.imp().console.borrow().is_some() || self.imp().other.borrow().is_some()
     }
 
     /// The screen of a machine elsewhere.
-    pub fn connect_vnc(&self, v: Rc<Vnc>) {
+    pub fn connect_other(&self, v: Rc<dyn Elsewhere>) {
         self.disconnect();
         let i = self.imp();
         i.asked.set((0, 0));
-        i.vnc.replace(Some(v.clone()));
+        i.other.replace(Some(v.clone()));
         v.run(self);
         let (board, me) = (self.clipboard(), self.downgrade());
         let id = board.connect_changed(move |_| if let Some(s) = me.upgrade().filter(|s| s.has_focus()) { s.give_text() });
@@ -691,7 +704,7 @@ impl Screen {
         if let Some((c, id)) = i.clipboard.take() {
             c.disconnect(id);
         }
-        if let Some(v) = i.vnc.take() {
+        if let Some(v) = i.other.take() {
             v.close();
         }
         i.shared.take();
@@ -703,7 +716,7 @@ impl Screen {
         self.queue_draw();
     }
 
-    fn redraw(&self) {
+    pub fn redraw(&self) {
         self.imp().changed.set(true);
         self.imp().strips.borrow_mut().iter_mut().for_each(|s| *s = None);
         self.queue_draw();
@@ -806,14 +819,14 @@ impl Screen {
                 i.flipped.set(false);
                 // blue first and 4 bytes: as it is. Others are turned around
                 let f = if matches!(format, 0x2002_0888 | 0x2002_8888) && stride >= w * 4 {
-                    i.other.take();
+                    i.odd.take();
                     Frame { width: w, height: h, data: vec![], map: Some(Arc::new(m)) }
                 } else {
                     let mut f = Frame::new(w, h);
                     if !f.put(0, 0, w as i32, h as i32, stride as u32, format, m.bytes()) {
                         return false;
                     }
-                    i.other.replace(Some(m));
+                    i.odd.replace(Some(m));
                     f
                 };
                 i.frame.replace(f);
@@ -829,7 +842,7 @@ impl Screen {
                 if x < 0 || y < 0 || w <= 0 || h <= 0 || (y + h) as usize > f.height || (x + w) as usize > f.width {
                     return true;
                 }
-                if let (None, Some(m)) = (&f.map, &*i.other.borrow()) {
+                if let (None, Some(m)) = (&f.map, &*i.odd.borrow()) {
                     let from = y as usize * m.stride;
                     let all = f.width as i32;
                     let _ = f.put(0, y, all, h, m.stride as u32, m.format, &m.bytes()[from..]);
@@ -877,7 +890,7 @@ impl Screen {
         true
     }
 
-    fn on_card(&self, d: Shared) {
+    pub fn on_card(&self, d: Shared) {
         let i = self.imp();
         if std::env::var_os("SPLASH_VIRTUALS_DEBUG").is_some() {
             eprintln!("on the card: {}x{}, part {:?}, {} planes, {:?} {:#x}, top first {}", d.width, d.height, d.part, d.planes.len(), d.fourcc.to_le_bytes().map(char::from), d.modifier, d.top_first);
@@ -956,7 +969,7 @@ impl Screen {
                 return;
             }
             i.text.replace(Some(t.to_string()));
-            if let Some(v) = &*i.vnc.borrow() {
+            if let Some(v) = &*i.other.borrow() {
                 return v.give_text(&t);
             }
             let n = i.serial.get() + 1;

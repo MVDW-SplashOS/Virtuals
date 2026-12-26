@@ -102,6 +102,11 @@ fn main() {
         elsewhere(&w, &dir);
         println!("elsewhere ok");
     }
+    if part == "spice" {
+        spice(&w, &dir);
+        println!("spice ok");
+        return;
+    }
     if part == "speed" {
         speed(&a, &w);
         return;
@@ -357,7 +362,7 @@ fn elsewhere(w: &Rc<Window>, dir: &std::path::Path) {
     spin(1000);
     let found = remote::running(std::path::Path::new("/nowhere"));
     for n in ["Other", "Third", "Plain"] {
-        assert!(found.iter().any(|f| f.name == n), "{n}: {found:?}");
+        assert!(found.iter().any(|f| f.place.name == n), "{n}: {found:?}");
     }
     gui::remote::ask(w);
     shot(&w.window, "f-ask");
@@ -393,7 +398,7 @@ fn elsewhere(w: &Rc<Window>, dir: &std::path::Path) {
     assert_eq!(go(Some("not this")).err(), Some(Wrong::Password));
     spin(300);
     let l = go(Some("geheim12")).ok().expect("the right password");
-    assert!(l.vnc.is_some() && l.qmp.is_some() && l.name == "Other");
+    assert!(l.screen.is_some() && l.qmp.is_some() && l.name == "Other");
     drop(l);
     // nothing there, and something else there
     assert!(matches!(wait(20, { let r = run.clone(); async move { remote::connect(&Place { address: "localhost:59999".into(), ..Place::default() }, None, &r).await } }), Err(Wrong::Other(_))));
@@ -460,4 +465,72 @@ fn speed(a: &Rc<App>, w: &Rc<Window>) {
     println!("{:?}: {} pictures in 10 s, {:.2} ms of processor time each", p.screen.size(), n1 - n0, (t1 - t0) as f64 * 10. / (n1 - n0).max(1) as f64);
     wait(10, { let v = v.clone(); async move { v.force_off().await } }).unwrap();
     spin(500);
+}
+
+/// Machines as Boxes and virt-manager have them: SPICE, through libvirt. Needs a
+/// QEMU with SPICE, TEST_ISO, and a stand-in for libvirt.so.0 that finds the
+/// control socket in FAKE_QMP.
+fn spice(w: &Rc<Window>, dir: &std::path::Path) {
+    use splash_virtuals::remote::{self, Place};
+    let q = host::program("qemu-system-x86_64").unwrap();
+    let (mon, sock) = (dir.join("mon"), dir.join("spice"));
+    std::env::set_var("FAKE_QMP", &mon);
+    let iso = std::env::var("TEST_ISO").unwrap();
+    let start = |more: &[&str]| std::process::Command::new(&q).args(["-M", "q35", "-accel", "tcg,thread=multi", "-smp", "4", "-m", "512", "-nodefaults", "-device", "virtio-vga", "-device", "qemu-xhci", "-device", "usb-tablet", "-device", "usb-kbd", "-cdrom", &iso]).args(more).spawn().unwrap();
+    let chardev = format!("socket,id=charmonitor,path={},server=on,wait=off", mon.display());
+    let mut one = start(&["-name", "guest=Boxed,debug-threads=on", "-uuid", "11111111-2222-4333-8444-555555555555", "-chardev", &chardev, "-mon", "chardev=charmonitor,id=monitor,mode=control", "-spice", "port=0,disable-ticketing=on"]);
+    let by = format!("unix=on,addr={},password-secret=s", sock.display());
+    let mut two = start(&["-name", "Locked", "-object", "secret,id=s,data=geheim", "-spice", &by]);
+    let mut three = start(&["-name", "Window", "-display", "none"]);
+    // they come by themselves
+    let names = || w.running.borrow().iter().map(|f| (f.place.name.clone(), f.by.clone(), !f.place.address.is_empty())).collect::<Vec<_>>();
+    assert!(until(15_000, || names().len() >= 3), "{:?}", names());
+    for (n, by, open) in [("Boxed", "libvirt", true), ("Locked", "QEMU", true), ("Window", "QEMU", false)] {
+        assert!(names().iter().any(|f| (f.0.as_str(), f.1.as_str(), f.2) == (n, by, open)), "{n}: {:?}", names());
+    }
+    shot(&w.window, "i-found");
+    assert!(has_text(&w.window, "Boxed"));
+    let place = |n: &str| w.running.borrow().iter().find(|f| f.place.name == n).unwrap().place.clone();
+
+    // through libvirt, clicked on the start page
+    let card = find(w.window.upcast_ref(), &|x| x.widget_name().starts_with("pid-") && has_text(x, "Boxed")).unwrap();
+    card.activate();
+    assert!(until(20_000, || w.remote.borrow().as_ref().is_some_and(|r| r.screen.size().is_some())), "no picture: {}", texts(&w.window));
+    let r = w.remote.borrow().clone().unwrap();
+    spin(50_000);
+    for k in [19, 24, 24, 20, 28] { r.screen.press(&[k]); spin(60); }
+    spin(5000);
+    for k in [23, 32, 28] { r.screen.press(&[k]); spin(60); }
+    spin(3000);
+    println!("SPICE: {:?}, {} pictures", r.screen.size(), r.screen.pictures());
+    shot(&w.window, "j-spice");
+    assert!(until(3000, || find(w.window.upcast_ref(), &|x| x.tooltip_text().as_deref() == Some("Menu")).is_some()));
+    // nothing is kept: it is found again as long as it runs
+    assert!(remote::kept().is_empty());
+    let l = remote::Libvirt { uri: "qemu:///session".into(), uuid: "11111111-2222-4333-8444-555555555555".into() };
+    wait(10, { let l = l.clone(); async move { l.act("toggle").await } }).unwrap();
+    wait(10, { let l = l.clone(); async move { l.act("toggle").await } }).unwrap();
+    let e = wait(10, async move { remote::Libvirt { uuid: "no".into(), ..l }.act("toggle").await }).unwrap_err();
+    assert_eq!(e, "Domain not found");
+    w.nav.pop();
+    spin(500);
+
+    // a password
+    let (run, p) = (dir.join("run"), place("Locked"));
+    let go = |pw: Option<&'static str>| wait(20, { let (p, r) = (p.clone(), run.clone()); async move { remote::connect(&p, pw, &r).await } });
+    use splash_virtuals::vnc::Wrong;
+    assert_eq!(go(None).err(), Some(Wrong::Password));
+    assert_eq!(go(Some("wrong")).err(), Some(Wrong::Password));
+    assert!(go(Some("geheim")).is_ok());
+    // an address without saying that it is SPICE
+    let r = wait(20, { let r = run.clone(); async move { remote::connect(&Place { address: p.address.replace("spice://", ""), ..Place::default() }, Some("geheim"), &r).await } });
+    assert!(r.is_ok(), "{:?}", r.err());
+
+    // gone from the page when they end
+    for p in [&mut one, &mut two, &mut three] {
+        p.kill().unwrap();
+        p.wait().unwrap();
+    }
+    assert!(until(10_000, || !names().iter().any(|n| ["Boxed", "Locked", "Window"].contains(&n.0.as_str()))));
+    let _ = std::fs::remove_file("/tmp/fake-paused");
 }

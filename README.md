@@ -13,7 +13,7 @@ the settings of VirtualBox and virt-manager in the properties of a machine.
 | Disks | VirtIO, SATA, NVMe, SCSI, USB; cache, larger, export; discs to change while it runs |
 | Network | NAT with forwarded ports, bridged, private between machines, only this computer; several cards |
 | Screen | The system gets the size of the window; full screen; OpenGL and Vulkan on the graphics card of this computer |
-| Elsewhere | Connects to another QEMU, here or on another computer: VNC or its control socket, also through SSH |
+| Other QEMUs | Those that run on this computer are on the start page by themselves, also those of GNOME Boxes and virt-manager. On another computer: VNC, SPICE or the control socket of QEMU, also through SSH |
 | Sharing | Copied text, a folder, USB devices |
 | Snapshots | Of a running machine with everything open in it, or of one that is off |
 | For those who know it | Own options for QEMU, its monitor, the command, the logs |
@@ -39,12 +39,12 @@ Downloads are in `images` next to it.
 | `src/run.rs` | starting, following and ending it; snapshots, USB |
 | `src/qmp.rs` | talking to QEMU |
 | `src/display.rs` | its screen, keyboard, pointer and copied text: the D-Bus display of QEMU |
-| `src/vnc.rs`, `src/remote.rs` | the screens of other QEMUs, and how to get there |
+| `src/vnc.rs`, `src/spice.rs`, `src/remote.rs` | the screens of other QEMUs, finding them and getting there |
 | `src/firmware.rs` | the memory of UEFI, with the keys of Secure Boot |
 | `src/disk.rs`, `src/store.rs` | disks and the folders of the machines |
 | `src/catalog.rs`, `data/systems.json` | systems to download |
 | `src/download.rs` | downloading and checking |
-| `src/helper.rs` | the only part that runs as root, through polkit: lends a USB device or a place on a network card |
+| `src/helper.rs` | the only part that runs as root, through polkit: lends a USB device or a place on a network card. As the user: talks to libvirt |
 | `src/gui/` | the windows |
 
 ## 3D
@@ -65,7 +65,20 @@ there is a card that is known to work. A machine with it cannot be saved while i
 runs, because nobody can save what is on the card. Without 3D the picture is in
 memory that QEMU and Virtuals share.
 
-There is no libvirt and no SPICE: QEMU runs as the user, one process for each
+## Machines of other programs
+
+Every 3 seconds the start page looks in `/proc` for QEMUs that something else
+started, and reads from their command where their screen is. Machines of libvirt
+(GNOME Boxes, also the one from Flathub, and virt-manager) have no address: libvirt
+hands out a connection to them. `splash-virtuals-helper libvirt` asks for it, with
+the `libvirt.so.0` of the system. SPICE shows one program at a time, so opening a
+machine here closes its picture in Boxes; it goes on running. A QEMU with a window
+of its own is listed but cannot be opened.
+
+Not in the SPICE client: sound, USB, dragging files, TLS, and packed pictures (it
+asks for plain ones). Windows with the old QXL driver may not be drawn completely.
+
+For its own machines Virtuals uses no libvirt and no SPICE: QEMU runs as the user, one process for each
 machine.
 
 ## The catalog

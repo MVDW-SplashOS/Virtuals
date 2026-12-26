@@ -22,6 +22,8 @@ pub struct Window {
     pub page: RefCell<Option<Rc<Page>>>,
     /// a machine elsewhere, instead of a page
     pub remote: RefCell<Option<Rc<remote::Remote>>>,
+    /// QEMUs that something else started; looked for all the time
+    pub running: RefCell<Vec<crate::remote::Found>>,
 }
 
 struct Card {
@@ -86,7 +88,7 @@ impl Window {
         window.set_content(Some(&toasts));
         bar.set_key_capture_widget(Some(&view));
 
-        let w = Rc::new(Window { app: app.clone(), window, nav, toasts, grid, stack, search, cards: RefCell::default(), page: RefCell::default(), remote: RefCell::default() });
+        let w = Rc::new(Window { app: app.clone(), window, nav, toasts, grid, stack, search, cards: RefCell::default(), page: RefCell::default(), remote: RefCell::default(), running: RefCell::default() });
         let me = Rc::downgrade(&w);
         w.grid.connect_child_activated(move |_, c| if let Some(w) = me.upgrade() {
             let v = w.app.vms.borrow().iter().find(|v| v.id() == c.widget_name().as_str()).cloned();
@@ -94,6 +96,12 @@ impl Window {
                 w.open(&v);
             } else if let Some(p) = crate::remote::kept().into_iter().find(|p| p.id == c.widget_name().as_str()) {
                 remote::open(&w, p, true);
+            } else if let Some(f) = w.running.borrow().iter().find(|f| format!("pid-{}", f.pid) == c.widget_name().as_str()).cloned() {
+                if f.place.address.is_empty() {
+                    w.alert("This Screen Cannot Be Opened", &format!("{} runs in a window of its own, or without a screen, and Virtuals cannot take that over. Start it with -vnc 127.0.0.1:1, or -display dbus,p2p=on and -qmp.", f.place.name));
+                } else {
+                    remote::open(&w, f.place, true);
+                }
             }
         });
         let me = Rc::downgrade(&w);
@@ -199,7 +207,34 @@ impl Window {
             glib::ControlFlow::Continue
         });
         w.fill();
+        w.look();
+        let me = Rc::downgrade(&w);
+        glib::timeout_add_seconds_local(3, move || {
+            let Some(w) = me.upgrade() else { return glib::ControlFlow::Break };
+            // (nobody sees it otherwise)
+            if w.page.borrow().is_none() && w.remote.borrow().is_none() && w.window.is_visible() {
+                w.look();
+            }
+            glib::ControlFlow::Continue
+        });
         w
+    }
+
+    /// Which QEMUs run here that are not ours.
+    fn look(self: &Rc<Self>) {
+        let (me, own) = (Rc::downgrade(self), self.app.store.run.clone());
+        glib::spawn_future_local(async move {
+            let Ok(mut now) = gio::spawn_blocking(move || crate::remote::running(&own)).await else { return };
+            // kept ones are there already
+            let kept = crate::remote::kept();
+            now.retain(|f| f.place.address.is_empty() || !kept.iter().any(|p| p.ssh.is_empty() && p.address == f.place.address));
+            if let Some(w) = me.upgrade() {
+                if *w.running.borrow() != now {
+                    w.running.replace(now);
+                    w.fill();
+                }
+            }
+        });
     }
 
     /// With a machine on the page all keys are for the system in it.
@@ -259,6 +294,9 @@ impl Window {
         for p in crate::remote::kept() {
             self.grid.append(&remote::card(self, &p));
         }
+        for f in self.running.borrow().iter() {
+            self.grid.append(&remote::found(f));
+        }
         self.filter();
     }
 
@@ -285,6 +323,18 @@ impl Window {
             if let Some(c) = &c {
                 c.set_visible(yes);
             }
+        }
+        for f in self.running.borrow().iter() {
+            let (id, yes) = (format!("pid-{}", f.pid), f.place.name.to_lowercase().contains(&want));
+            let mut c = self.grid.first_child();
+            while let Some(x) = c {
+                if x.widget_name() == id {
+                    x.set_visible(yes);
+                }
+                c = x.next_sibling();
+            }
+            others = true;
+            any |= yes;
         }
         self.stack.set_visible_child_name(if self.cards.borrow().is_empty() && !others { "empty" } else if any { "all" } else { "none" });
     }

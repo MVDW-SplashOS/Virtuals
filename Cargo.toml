@@ -32,10 +32,13 @@ glib = { version = "0.20", features = ["v2_68"] }
 des = "0.8"
 flate2 = "1"
 futures-channel = "0.3"
+libloading = "0.8"
 regex-lite = "0.1"
+rsa = "0.9"
 rustix = { version = "1", features = ["net", "fs", "process", "mm"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha1 = "0.10"
 sha2 = "0.10"
 splash-ui = { git = "https://github.com/MVDW-SplashOS/SplashKit" }
 
