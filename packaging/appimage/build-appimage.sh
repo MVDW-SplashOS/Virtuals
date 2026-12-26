@@ -36,7 +36,8 @@ install -m755 "$repo/target/release/splash-virtuals-helper" "$vm/libexec/"
 install -m755 "$(command -v swtpm)" "$vm/bin/"
 
 # what stays the system's, besides the excludelist: what its graphics drivers
-# are built against, and PipeWire, which loads plugins of its own version
+# are built against, and PipeWire, which loads plugins of its own version. (The
+# loader of Vulkan is packed: GTK needs it to start and SplashOS has none.)
 skip=$work/skip
 sed 's/[[:space:]]*#.*//; /^$/d' "$here/excludelist" > "$skip"
 cat >> "$skip" << 'EOF'
@@ -44,7 +45,6 @@ libgdk_pixbuf-2.0.so.0
 libpipewire-0.3.so.0
 libsystemd.so.0
 libudev.so.1
-libvulkan.so.1
 libgbm.so.1
 libdrm.so.2
 libstdc++.so.6
